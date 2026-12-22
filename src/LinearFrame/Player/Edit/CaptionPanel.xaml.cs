@@ -318,6 +318,7 @@ public partial class CaptionPanel : UserControl
             Title = L.T("Edit.FontPick"),
             Filter = L.T("Edit.FontFilter") + "|" + string.Join(";", FontBook.Extensions.Select(x => "*" + x)),
             Multiselect = true,
+            RestoreDirectory = true,
         };
         var owner = Window.GetWindow(this);
         if (dlg.ShowDialog(owner) != true) return;

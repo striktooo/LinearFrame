@@ -89,12 +89,13 @@ public sealed class ShapeAnnotation : Annotation
     public ShapeKind Kind { get; set; }
     public override bool IsBaseLayer => Kind == ShapeKind.Pixelate;
 
-    // cached mosaic for pixelate
+    // cached mosaic for pixelate, and what its squares are made up from (see ImageOps.Pixelate)
     internal BitmapSource? Mosaic;
     internal Rect MosaicRect;
+    internal int Seed { get; private init; } = System.Security.Cryptography.RandomNumberGenerator.GetInt32(int.MaxValue);
 
     public override Rect Bounds => Inflate(Rect, Width / 2);
-    public override Annotation Clone() => new ShapeAnnotation { Color = Color, Width = Width, Rect = Rect, Kind = Kind };
+    public override Annotation Clone() => new ShapeAnnotation { Color = Color, Width = Width, Rect = Rect, Kind = Kind, Seed = Seed };
     public override void Offset(Vector v) { var r = Rect; r.Offset(v); Rect = r; Mosaic = null; }
 
     public override bool HitTest(Point p, double tol)
@@ -322,7 +323,7 @@ public static class AnnotationRenderer
         {
             int block = Math.Max(6, (int)Math.Round(Math.Min(area.Width, area.Height) / 9.0));
             block = Math.Min(block, 24);
-            var mosaic = ImageOps.Pixelate(doc.Pixels, area, block);
+            var mosaic = ImageOps.Pixelate(doc.Pixels, area, block, s.Seed);
             if (mosaic == null) return;
             s.Mosaic = mosaic.ToBitmap();
             s.MosaicRect = target;

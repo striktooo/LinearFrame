@@ -19,7 +19,7 @@ internal static class EditExport
     private static Task<string>? _encoder;
 
     /// <summary>The fastest H.264 encoder this PC really has (NVIDIA, AMD, Intel) or the CPU one - tested once.</summary>
-    public static Task<string> EncoderAsync() => _encoder ??= Task.Run(async () =>
+    public static Task<string> EncoderAsync() => _encoder is { IsFaulted: false, IsCanceled: false } known ? known : _encoder = Task.Run(async () =>
     {
         foreach (var enc in new[] { "h264_nvenc", "h264_amf", "h264_qsv" })
         {
@@ -90,7 +90,7 @@ internal static class EditExport
 
     public static async Task<(bool Ok, string Error)> RenderAsync(EditProject p, string output, IProgress<double>? progress, CancellationToken ct)
     {
-        var temp = Path.Combine(Path.GetTempPath(), "LinearFrame", "export-" + Guid.NewGuid().ToString("N")[..8]);
+        var temp = Path.Combine(TempFiles.Folder(), "export-" + Guid.NewGuid().ToString("N")[..8]);
         Directory.CreateDirectory(temp);
         try
         {
@@ -338,7 +338,7 @@ internal static class EditExport
             StandardErrorEncoding = Encoding.UTF8,
         };
         foreach (var a in args) psi.ArgumentList.Add(a);
-        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("ffmpeg did not start");
+        using var proc = await Task.Run(() => Ffmpeg.Launch(psi), CancellationToken.None) ?? throw new InvalidOperationException("ffmpeg did not start");
         var err = new StringBuilder();
         var errTask = Task.Run(async () =>
         {

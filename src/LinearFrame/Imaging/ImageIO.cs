@@ -17,16 +17,78 @@ public static class ImageIO
         return ms.ToArray();
     }
 
-    public static byte[] EncodeJpg(BitmapSource bmp, int quality = 92)
+    public static byte[] EncodeJpg(BitmapSource bmp, int quality = 92, BitmapMetadata? metadata = null)
     {
         BitmapSource src = bmp;
         if (bmp.Format == PixelFormats.Bgra32 || bmp.Format == PixelFormats.Pbgra32)
             src = Flatten(bmp, Colors.White);
         var enc = new JpegBitmapEncoder { QualityLevel = quality };
-        enc.Frames.Add(BitmapFrame.Create(src));
+        enc.Frames.Add(BitmapFrame.Create(src, null, metadata, null));
         using var ms = new MemoryStream();
-        enc.Save(ms);
+        try { enc.Save(ms); }
+        catch (Exception ex) when (metadata != null)
+        {
+            Log.Warn("Photo saved without its date: " + ex.Message);
+            return EncodeJpg(bmp, quality);
+        }
         return ms.ToArray();
+    }
+
+    /// <summary>
+    /// What an edited photo keeps of the original's details: when it was taken and with what - so it stays in its place
+    /// in an album. Nothing else: the small preview inside the file would still show what was blurred or cut away, and
+    /// the place where it was taken is nobody's business once the picture is made to be shown around.
+    /// </summary>
+    private static BitmapMetadata? Taken(string path)
+    {
+        try
+        {
+            using var fs = OpenRead(path);
+            if (BitmapDecoder.Create(fs, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0].Metadata is not BitmapMetadata old) return null;
+            BitmapMetadata? md = null;
+            // camera make and model; the date changed, taken, digitised
+            foreach (var tag in new[] { "{ushort=271}", "{ushort=272}", "{ushort=306}", "exif/{ushort=36867}", "exif/{ushort=36868}" })
+                foreach (var root in new[] { "/app1/ifd/", "/ifd/" }) // JPEG; HEIC, TIFF
+                {
+                    object? v = null;
+                    try { v = old.GetQuery(root + tag); } catch { /* not in this file */ }
+                    if (v is not string { Length: > 0 } text) continue;
+                    (md ??= new BitmapMetadata("jpg")).SetQuery("/app1/ifd/" + tag, text);
+                    break;
+                }
+            return md;
+        }
+        catch { return null; }
+    }
+
+    /// <summary>
+    /// Saves an edited picture back where it came from and returns the file it is in. A PNG or JPEG is replaced - one that
+    /// is not a screenshot of ours (<paramref name="ownFolder"/>) goes to the Recycle Bin first. A picture in any other
+    /// format (HEIC, WebP, GIF, TIFF...) can't be written as what it is: it stays, and the edited one goes beside it.
+    /// </summary>
+    public static string SaveEdited(BitmapSource bmp, string path, string ownFolder, byte[]? png = null)
+    {
+        path = Path.GetFullPath(path);
+        string dir = Path.GetDirectoryName(path)!, name = Path.GetFileNameWithoutExtension(path), ext = Path.GetExtension(path).ToLowerInvariant();
+        bool ours = string.Equals(dir.TrimEnd('\\'), Path.GetFullPath(ownFolder).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+        bool jpeg = ext is ".jpg" or ".jpeg" or ".jpe" or ".jfif", photo = jpeg || ext is ".heic" or ".heif" or ".avif";
+        byte[] bytes = photo ? EncodeJpg(bmp, ours ? 92 : 95, ours ? null : Taken(path)) : png ?? EncodePng(bmp);
+        string beside = Path.Combine(dir, $".lf-{Guid.NewGuid():N}.tmp");
+        File.WriteAllBytes(beside, bytes);
+        try
+        {
+            string target = path;
+            if (!jpeg && ext != ".png") target = UniquePath(dir, name, photo ? ".jpg" : ".png");
+            else if (!ours)
+            {
+                var created = File.GetCreationTime(path);
+                if (ShellUtil.MoveToRecycleBin(path)) { try { File.SetCreationTime(beside, created); } catch { /* not important */ } }
+                else target = UniquePath(dir, $"{name} ({L.T("Edit.EditedSuffix")})", ext); // it can't be put aside: it stays
+            }
+            File.Move(beside, target, true);
+            return target;
+        }
+        finally { if (File.Exists(beside)) File.Delete(beside); }
     }
 
     public static BitmapSource Flatten(BitmapSource bmp, Color background)
@@ -101,52 +163,43 @@ public static class ImageIO
             var data = new DataObject();
             data.SetImage(bmp);
             data.SetData("PNG", new MemoryStream(png), false);
-            for (int attempt = 0; attempt < 12; attempt++)
-            {
-                try
-                {
-                    Clipboard.SetDataObject(data, true);
-                    return true;
-                }
-                catch (COMException) { Thread.Sleep(60); }
-                catch (ExternalException) { Thread.Sleep(60); }
-            }
+            return WhenFree(() => Clipboard.SetDataObject(data, true));
         }
         catch (Exception ex) { Log.Error("Clipboard failed", ex); }
         return false;
     }
 
-    /// <summary>Text on the clipboard (recognised text, a QR code's content).</summary>
-    public static bool CopyText(string text)
+    /// <summary>
+    /// The clipboard belongs to everybody: while another program holds it, this asks again for a moment. (WPF asks ten
+    /// times itself, for a second. Twelve rounds of that - what this used to do - would have been a window frozen for 13 s.)
+    /// </summary>
+    private static bool WhenFree(Action use)
     {
-        for (int attempt = 0; attempt < 12; attempt++)
+        long until = Environment.TickCount64 + 1500;
+        while (true)
         {
             try
             {
-                Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, text), true);
+                use();
                 return true;
             }
-            catch (COMException) { Thread.Sleep(60); }
-            catch (ExternalException) { Thread.Sleep(60); }
+            catch (ExternalException ex) // (COMException is one of them)
+            {
+                if (Environment.TickCount64 > until)
+                {
+                    Log.Warn("The clipboard is held by another program: " + ex.Message);
+                    return false;
+                }
+                Thread.Sleep(40);
+            }
         }
-        return false;
     }
 
+    /// <summary>Text on the clipboard (recognised text, a QR code's content).</summary>
+    public static bool CopyText(string text) => WhenFree(() => Clipboard.SetDataObject(new DataObject(DataFormats.UnicodeText, text), true));
+
     /// <summary>Empties the clipboard (the "Clear the clipboard" shortcut).</summary>
-    public static bool ClearClipboard()
-    {
-        for (int attempt = 0; attempt < 12; attempt++)
-        {
-            try
-            {
-                Clipboard.Clear();
-                return true;
-            }
-            catch (COMException) { Thread.Sleep(60); }
-            catch (ExternalException) { Thread.Sleep(60); }
-        }
-        return false;
-    }
+    public static bool ClearClipboard() => WhenFree(Clipboard.Clear);
 
     /// <summary>Files on the clipboard, as Explorer's Copy puts them (a paste into a chat or a folder takes all of them).</summary>
     public static bool CopyFilesToClipboard(IReadOnlyList<string> files)
@@ -158,16 +211,7 @@ public static class ImageIO
             foreach (var f in files) list.Add(f);
             data.SetFileDropList(list);
             data.SetData("Preferred DropEffect", new MemoryStream(BitConverter.GetBytes(1)), false); // copy, not move
-            for (int attempt = 0; attempt < 12; attempt++)
-            {
-                try
-                {
-                    Clipboard.SetDataObject(data, true);
-                    return true;
-                }
-                catch (COMException) { Thread.Sleep(60); }
-                catch (ExternalException) { Thread.Sleep(60); }
-            }
+            return WhenFree(() => Clipboard.SetDataObject(data, true));
         }
         catch (Exception ex) { Log.Error("Clipboard (files) failed", ex); }
         return false;
@@ -203,7 +247,9 @@ public static class ImageIO
             int orientation = Probe(path)?.Orientation ?? 1;
             using var fs = OpenRead(path);
             var dec = BitmapDecoder.Create(fs, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
-            BitmapSource frame = Orient(dec.Frames[0], orientation); // a phone photo stands the right way up
+            // A phone photo stands the right way up. One with a colour profile of its own (iPhones: Display P3) also gets
+            // plain colours, the ones the viewer shows: the edited file will not say that it needs a profile.
+            BitmapSource frame = HasOwnColors(dec.Frames[0]) && Probe(path) is { } info ? Decode(path, info, 0) : Orient(dec.Frames[0], orientation);
             if (frame.Format != PixelFormats.Bgra32)
                 frame = new FormatConvertedBitmap(frame, PixelFormats.Bgra32, null, 0);
             // normalise DPI to 96 so 1 image pixel == 1 unit everywhere
@@ -215,6 +261,21 @@ public static class ImageIO
             Log.Error("Load image failed", ex);
             return null;
         }
+    }
+
+    /// <summary>The picture carries a colour profile, and not just the usual one (sRGB).</summary>
+    private static bool HasOwnColors(BitmapFrame f)
+    {
+        try
+        {
+            if (f.ColorContexts is not { Count: > 0 } all) return false;
+            using var profile = all[0].OpenProfileStream();
+            using var ms = new MemoryStream();
+            profile.CopyTo(ms);
+            string text = System.Text.Encoding.Latin1.GetString(ms.GetBuffer(), 0, (int)ms.Length).Replace("\0", "");
+            return ms.Length > 128 && !text.Contains("sRGB", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; } // no profile inside, only the note "this is sRGB"
     }
 
     // ------------------------------------------------------------------ viewing pictures

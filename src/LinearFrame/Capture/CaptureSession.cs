@@ -288,7 +288,7 @@ public sealed class CaptureSession
         });
     }
 
-    /// <summary>The text in the selection goes to the clipboard (read by Windows' own OCR), the screenshot is dropped.</summary>
+    /// <summary>The text in the selection goes to the clipboard, the screenshot is dropped.</summary>
     public async void CopyText(CaptureOverlayWindow source)
     {
         if (_finished) return;
@@ -312,7 +312,8 @@ public sealed class CaptureSession
         _finished = true;
         CloseOverlays();
         Current = null;
-        if (ImageIO.CopyText(text.Text)) Hud.Show(L.T("Live.Copied"), "copy");
+        bool copied = ImageIO.CopyText(text.Text);
+        Hud.Show(L.T(copied ? "Live.Copied" : "Clipboard.Busy"), copied ? "copy" : "warning");
         Log.Info($"Copied text: {text.Lines.Count} lines, {text.Text.Length} characters");
         Memory.TrimSoon();
     }
@@ -324,6 +325,25 @@ public sealed class CaptureSession
     }
 
     // ------------------------------------------------------------------ results
+
+    /// <summary>
+    /// Puts a screenshot into its folder. Null when that is not possible (the drive is gone, the disk is full): the
+    /// picture then still goes to the clipboard and the preview says that it was not saved.
+    /// </summary>
+    private static async Task<string?> TrySave(byte[] file, AppSettings s)
+    {
+        try
+        {
+            string path = await Task.Run(() => ImageIO.SaveScreenshotBytes(file, s));
+            App.Instance?.NotifyScreenshotsChanged();
+            return path;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("The screenshot was not saved", ex);
+            return null;
+        }
+    }
 
     private static async void Deliver(AppSettings s, PixelBuffer shot, ExportSize size, CaptureAction action, MonitorInfo monitor, HdResult? hd, ClipTicket? ticket = null)
     {
@@ -337,18 +357,12 @@ public sealed class CaptureSession
             if (action == CaptureAction.Edit)
             {
                 var original = shot.ToBitmap();
-                string? path = null;
-                if (s.AutoSave)
-                {
-                    var png = await Task.Run(() => ImageIO.Encode(original, s.ImageFormat));
-                    path = await Task.Run(() => ImageIO.SaveScreenshotBytes(png, s));
-                    App.Instance?.NotifyScreenshotsChanged();
-                }
+                string? path = s.AutoSave ? await TrySave(await Task.Run(() => ImageIO.Encode(original, s.ImageFormat)), s) : null;
                 var doc = new MarkupDocument(original) { FilePath = path, ExportSize = size };
                 var ed = new EditorWindow(doc);
-                ed.Show();
-                ed.Activate();
-                if (hd is { Image: null }) Hud.Show(badge!, "info", ed);
+                WindowHelper.BringToFront(ed);
+                if (s.AutoSave && path == null) Hud.Show(L.T("Capture.NotSaved"), "info", ed);
+                else if (hd is { Image: null }) Hud.Show(badge!, "info", ed);
                 return;
             }
 
@@ -368,12 +382,19 @@ public sealed class CaptureSession
                     Filter = "PNG|*.png|JPG|*.jpg",
                     DefaultExt = ".png",
                     InitialDirectory = s.ScreenshotFolder,
+                    RestoreDirectory = true,
                 };
                 if (dlg.ShowDialog() != true) return;
                 var fmt = dlg.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) ? ImageFormatKind.Jpg : ImageFormatKind.Png;
                 var bytes = await Task.Run(() => ImageIO.Encode(output, fmt));
-                await File.WriteAllBytesAsync(dlg.FileName, bytes);
                 if (s.CopyToClipboard) ImageIO.CopyToClipboard(output);
+                try { await File.WriteAllBytesAsync(dlg.FileName, bytes); }
+                catch (Exception ex)
+                {
+                    Log.Error("Save as", ex);
+                    Hud.Show(L.T("Capture.NotSaved"), "info");
+                    return;
+                }
                 Hud.Show(hd is { Image: null } ? badge! : L.T("Capture.Saved"), hd is { Image: null } ? "info" : "check");
                 App.Instance?.NotifyScreenshotsChanged();
                 return;
@@ -386,8 +407,8 @@ public sealed class CaptureSession
             if (s.AutoSave)
             {
                 byte[] fileBytes = s.ImageFormat == ImageFormatKind.Png ? pngBytes : await Task.Run(() => ImageIO.EncodeJpg(output));
-                saved = await Task.Run(() => ImageIO.SaveScreenshotBytes(fileBytes, s));
-                App.Instance?.NotifyScreenshotsChanged();
+                saved = await TrySave(fileBytes, s);
+                if (saved == null) (badge, badgeGood) = (L.T("Capture.NotSaved"), false);
             }
             if (s.CopyToClipboard)
             {
@@ -404,7 +425,7 @@ public sealed class CaptureSession
                 CaptureToast.Show(output, saved, monitor, badge, badgeGood, preview == null ? null : await preview);
                 CaptureToast.FindCode(output); // a QR code in the screenshot: its link on the preview
             }
-            else if (hd is { Image: null }) Hud.Show(badge!, "info");
+            else if (badge != null && !badgeGood) Hud.Show(badge, "info");
             else Hud.Show(s.CopyToClipboard ? L.T("Capture.Copied") : L.T("Capture.Saved"), s.CopyToClipboard ? "copy" : "check");
         }
         catch (Exception ex)

@@ -54,6 +54,7 @@ public sealed class AlertWindow : Window
     public static bool Ask(Window? owner, string title, string message, string action, string? cancel = null,
         string icon = "trash", bool danger = true, bool? dark = null)
     {
+        if (TestAnswer != null) return TestAnswer(title);
         try
         {
             var w = new AlertWindow(owner, title, message, action, cancel ?? L.T("Common.Cancel"), icon, danger, dark ?? Theme.IsDark);
@@ -68,6 +69,9 @@ public sealed class AlertWindow : Window
                 MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
         }
     }
+
+    /// <summary>For the self-test: answers in your place.</summary>
+    internal static Func<string, bool>? TestAnswer { get; set; }
 
     /// <summary>A message with one OK button (e.g. why saving failed).</summary>
     public static void Tell(Window? owner, string title, string message, string icon = "warning", bool? dark = null)
@@ -264,11 +268,12 @@ public sealed class AlertWindow : Window
             // a tiny window: the card alone, centred over it
             _shade.Visibility = Visibility.Collapsed;
             int w = (int)Math.Ceiling(need.Width * k), h = (int)Math.Ceiling(need.Height * k);
-            Native.SetWindowPos(me, IntPtr.Zero, r.Left + (r.Width - w) / 2, r.Top + (r.Height - h) / 2, w, h, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            int x = r.Left + (r.Width - w) / 2, y = r.Top + (r.Height - h) / 2;
+            WindowHelper.MoveTo(me, new Native.RECT(x, y, x + w, y + h));
             return;
         }
         _shade.Visibility = Visibility.Visible;
-        Native.SetWindowPos(me, IntPtr.Zero, r.Left, r.Top, r.Width, r.Height, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        WindowHelper.MoveTo(me, r);
         // Windows 11 rounds a normal window's corners: the shade over it follows them
         bool round = Environment.OSVersion.Version.Build >= 22000 && !zoomed && !whole;
         _shade.CornerRadius = new CornerRadius(round ? 8 : 0);

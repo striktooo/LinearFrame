@@ -31,7 +31,7 @@ public partial class App : Application
     protected override void OnStartup(StartupEventArgs e)
     {
         Instance = this;
-        var args = e.Args;
+        var args = Program.Args;
 
         // Elevated helper that installs / removes the virtual screen for HD captures (no UI, exit code = result)
         if (args.Length > 0 && args[0] == "--hd-setup")
@@ -52,12 +52,13 @@ public partial class App : Application
         }
 
         // (a second start normally never gets here - Program.Main hands it over; this is two copies starting at once)
-        _mutex = new Mutex(true, SingleInstance.LockName, out bool created);
-        if (!created)
+        for (int i = 0; ; i++)
         {
-            SingleInstance.HandOver(args);
+            _mutex = new Mutex(true, SingleInstance.LockName, out bool created);
+            if (created) break;
             _mutex.Dispose();
             _mutex = null;
+            if (i < 2 && !SingleInstance.HandOver(args)) continue; // that one has just left: this copy takes its place
             Shutdown(0);
             return;
         }
@@ -299,14 +300,28 @@ public partial class App : Application
             {
                 var v = VirtualScreen.Find();
                 if (tidy && v is { Attached: true } && CaptureSession.Current == null && HdSetup.OwnsDriver) VirtualScreen.Park(force: true);
-                return v != null;
+                return (There: v != null, Gone: v == null && Settings.HdEnabled && HdSetup.DeviceGone());
             }
-            catch (Exception ex) { Log.Error("HD state", ex); return false; }
+            catch (Exception ex) { Log.Error("HD state", ex); return (There: false, Gone: false); }
             finally { Interlocked.Exchange(ref _hdRefreshing, 0); }
         }).ContinueWith(t => Dispatcher.InvokeAsync(() =>
         {
-            if (HdInstalled == t.Result) return;
-            HdInstalled = t.Result;
+            var (there, gone) = t.Result;
+            if (gone && Settings.HdEnabled && !HdBusy)
+            {
+                // Switched on here, but somebody has taken the virtual screen out of Windows (Device Manager, a driver
+                // cleaner): captures have been plain ones since, and nothing said so. Said once; the switch goes off.
+                Log.Warn("HD captures are switched on but Windows no longer has the virtual screen - switched off");
+                Settings.HdEnabled = false;
+                Settings.Save();
+                HdInstalled = false;
+                HdStatus = L.T("Hd.Gone");
+                HdChanged?.Invoke();
+                _tray?.ShowInfo("LinearFrame", HdStatus);
+                return;
+            }
+            if (HdInstalled == there) return;
+            HdInstalled = there;
             HdChanged?.Invoke();
         }));
     }
@@ -505,6 +520,9 @@ public partial class App : Application
             _player.Closed += (_, _) => { _player = null; Memory.TrimSoon(3000); };
         }
         _player.OpenFile(path, edit, cut);
+        // a song's waveform and the editor want FFmpeg as soon as the file is open; a film only when it is edited
+        if (edit || MediaFormats.IsAudio(path)) Task.Run(Ffmpeg.Standby);
+        else After(TimeSpan.FromSeconds(3), () => { if (_player != null) Task.Run(Ffmpeg.Standby); });
         Settings.AddRecentMedia(path);
         Settings.Save();
         _main?.RefreshRecent();
@@ -516,6 +534,7 @@ public partial class App : Application
         {
             Filter = MediaFormats.DialogFilter,
             Title = "LinearFrame",
+            RestoreDirectory = true, // (LinearFrame stays in its own folder - see Program.LeaveFolder)
         };
         if (dlg.ShowDialog() == true) OpenAny(dlg.FileName);
     }
@@ -528,33 +547,48 @@ public partial class App : Application
     }
 
     /// <summary>A still picture opens in the viewer; a GIF/WebP that moves (or a format Windows can't read) plays in the player.</summary>
-    public void OpenImage(string path)
+    public async void OpenImage(string path)
     {
-        var info = ImageIO.Probe(path);
-        if (info == null ? MediaFormats.IsAnimatedImage(path) : ImageIO.IsAnimated(path, info))
+        long asked = Environment.TickCount64;
+        int id = ++_pictureAsked;
+        // (looked at on another thread: its drive may have to wake up, its format's decoder to be loaded)
+        var look = Task.Run(() =>
         {
-            OpenMedia(path);
-            return;
-        }
+            var i = ImageIO.Probe(path);
+            return (Info: i, Moves: i == null ? MediaFormats.IsAnimatedImage(path) : ImageIO.IsAnimated(path, i));
+        });
+        if (!MediaFormats.IsAnimatedImage(path)) Viewer(); // a photo never moves: its window is built meanwhile
+        var (info, moves) = await look;
+        if (id != _pictureAsked) return; // another one was asked for
+        if (moves) OpenMedia(path);
+        else Viewer().Open(path, info, asked);
+    }
+
+    private int _pictureAsked;
+
+    private ImageViewerWindow Viewer()
+    {
         _viewerUsed = true;
         if (_viewer == null)
         {
             _viewer = new ImageViewerWindow();
             _viewer.Closed += (_, _) => _viewer = null;
         }
-        _viewer.Open(path, info);
+        return _viewer;
     }
 
-    public void OpenImageInEditor(string path)
+    public async void OpenImageInEditor(string path)
     {
         try
         {
-            var doc = MarkupDocument.FromFile(path);
-            new EditorWindow(doc).Show();
+            // (read on another thread: a big photo takes a few hundred ms, and the viewer must not freeze meanwhile)
+            var doc = await Task.Run(() => MarkupDocument.FromFile(path));
+            WindowHelper.BringToFront(new EditorWindow(doc));
         }
         catch (Exception ex)
         {
             Log.Error("Open image failed", ex);
+            Hud.Show(L.T("Player.OpenFailed"), "info");
         }
     }
 
@@ -567,8 +601,22 @@ public partial class App : Application
 
     public void NotifyScreenshotsChanged() => _main?.ScheduleShotsReload();
 
+    /// <summary>
+    /// Closes the windows that may hold unsaved work: the player with its editor, the picture editors. One that does asks
+    /// first; when the answer is to keep it, it stays open and this says false.
+    /// </summary>
+    internal bool CloseWork()
+    {
+        foreach (Window w in Windows.Cast<Window>().Where(w => w is PlayerWindow or EditorWindow).ToList())
+        {
+            try { w.Close(); } catch { /* closing already */ }
+        }
+        return !Windows.Cast<Window>().Any(w => w is PlayerWindow or EditorWindow && w.IsVisible);
+    }
+
     public void Quit()
     {
+        if (!CloseWork()) return; // (Shutdown would ask once more and close everything whatever the answer)
         try
         {
             _hotkeys?.UnregisterAll();
@@ -589,6 +637,7 @@ public partial class App : Application
     protected override void OnExit(ExitEventArgs e)
     {
         _tray?.Dispose();
+        AppSettings.Flush();
         _msg?.Dispose();
         try { _mutex?.ReleaseMutex(); } catch { /* not owned */ }
         _mutex?.Dispose();

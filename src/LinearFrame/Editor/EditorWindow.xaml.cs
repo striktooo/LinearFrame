@@ -75,7 +75,7 @@ public partial class EditorWindow : Window
         {
             FitZoom();
             _initialFitDone = true;
-            View.Focus();
+            if (!AppPaths.Ghost) View.Focus(); // (asking for the keyboard can bring a window to the front)
         };
         Scroller.SizeChanged += (_, _) => { if (_initialFitDone && _autoFit) FitZoom(); };
         SizeChanged += (_, _) => TitleText.Visibility = ActualWidth < 1320 ? Visibility.Collapsed : Visibility.Visible;
@@ -85,6 +85,13 @@ public partial class EditorWindow : Window
     }
 
     private bool _autoFit = true;
+
+    /// <summary>On a screen with another scaling: the picture fits again (its window got its size there before its scaling).</summary>
+    protected override void OnDpiChanged(DpiScale oldDpi, DpiScale newDpi)
+    {
+        base.OnDpiChanged(oldDpi, newDpi);
+        Dispatcher.BeginInvoke(new Action(() => { if (_initialFitDone && _autoFit) FitZoom(); }), System.Windows.Threading.DispatcherPriority.Loaded);
+    }
 
     private void SizeInitialWindow()
     {
@@ -471,8 +478,9 @@ public partial class EditorWindow : Window
     private void FitZoom()
     {
         _autoFit = true;
-        var vp = new Size(Scroller.ViewportWidth > 0 ? Scroller.ViewportWidth : Scroller.ActualWidth,
-                          Scroller.ViewportHeight > 0 ? Scroller.ViewportHeight : Scroller.ActualHeight);
+        // (Its own size, not its viewport: while the window changes size that is still the one before. On a screen with
+        // another scaling a photo came up too big for its window. With all of it in view there are no scroll bars.)
+        var vp = new Size(Scroller.ActualWidth, Scroller.ActualHeight);
         if (vp.Width <= 0) return;
         View.SetZoom(View.FitZoom(vp));
         UpdateStatus();
@@ -580,26 +588,31 @@ public partial class EditorWindow : Window
         try
         {
             byte[]? png = null;
+            bool copied = false;
             if (_s.CopyToClipboard)
             {
                 png = await Task.Run(() => ImageIO.EncodePng(bmp));
-                ImageIO.CopyToClipboard(bmp, png);
+                copied = ImageIO.CopyToClipboard(bmp, png);
             }
             bool changed = !_doc.IsPristine || _doc.ExportSize != ExportSize.Original;
-            if (_doc.FilePath != null && changed)
+            string done = L.T(copied ? "Capture.Copied" : "Capture.Saved");
+            if (_doc.FilePath is string path && changed)
             {
-                var path = _doc.FilePath;
-                bool jpg = path.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase) || path.EndsWith(".jpeg", StringComparison.OrdinalIgnoreCase);
-                var bytes = jpg ? await Task.Run(() => ImageIO.EncodeJpg(bmp)) : png ?? await Task.Run(() => ImageIO.EncodePng(bmp));
-                await Task.Run(() => { File.WriteAllBytes(path + ".tmp", bytes); File.Move(path + ".tmp", path, true); });
+                string saved = await Task.Run(() => ImageIO.SaveEdited(bmp, path, _s.ScreenshotFolder, png));
+                if (!string.Equals(saved, System.IO.Path.GetFullPath(path), StringComparison.OrdinalIgnoreCase))
+                    done = L.F("Editor.SavedAs", System.IO.Path.GetFileName(saved)); // the original stays as it is
             }
             else if (_doc.FilePath == null && _s.AutoSave)
             {
                 var bytes = _s.ImageFormat == ImageFormatKind.Png ? png ?? await Task.Run(() => ImageIO.EncodePng(bmp)) : await Task.Run(() => ImageIO.EncodeJpg(bmp));
                 _doc.FilePath = await Task.Run(() => ImageIO.SaveScreenshotBytes(bytes, _s));
             }
+            else if (_doc.FilePath == null && !copied && !await SaveAsAsync())
+            {
+                return; // neither the clipboard nor a file has it (both are switched off): it stays open
+            }
             App.Instance?.NotifyScreenshotsChanged();
-            Hud.Show(_s.CopyToClipboard ? L.T("Capture.Copied") : L.T("Capture.Saved"), _s.CopyToClipboard ? "copy" : "check");
+            Hud.Show(done, copied ? "copy" : "check");
             _closingConfirmed = true;
             Close();
         }
@@ -610,7 +623,10 @@ public partial class EditorWindow : Window
         }
     }
 
-    private async void SaveAs()
+    private void SaveAs() => _ = SaveAsAsync();
+
+    /// <summary>Asks for a place and saves the picture there. False when that was called off or did not work.</summary>
+    private async Task<bool> SaveAsAsync()
     {
         var dlg = new Microsoft.Win32.SaveFileDialog
         {
@@ -618,15 +634,26 @@ public partial class EditorWindow : Window
             Filter = "PNG|*.png|JPG|*.jpg",
             DefaultExt = ".png",
             InitialDirectory = _s.ScreenshotFolder,
+            RestoreDirectory = true,
         };
-        if (dlg.ShowDialog(this) != true) return;
-        var bmp = await RenderOutput();
-        if (bmp == null) return;
-        bool jpg = dlg.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase);
-        var bytes = await Task.Run(() => jpg ? ImageIO.EncodeJpg(bmp) : ImageIO.EncodePng(bmp));
-        await File.WriteAllBytesAsync(dlg.FileName, bytes);
-        Hud.Show(L.T("Capture.Saved"), "check", this);
-        App.Instance?.NotifyScreenshotsChanged();
+        if (dlg.ShowDialog(this) != true) return false;
+        try
+        {
+            var bmp = await RenderOutput();
+            if (bmp == null) return false;
+            bool jpg = dlg.FileName.EndsWith(".jpg", StringComparison.OrdinalIgnoreCase);
+            var bytes = await Task.Run(() => jpg ? ImageIO.EncodeJpg(bmp) : ImageIO.EncodePng(bmp));
+            await File.WriteAllBytesAsync(dlg.FileName, bytes);
+            Hud.Show(L.T("Capture.Saved"), "check", this);
+            App.Instance?.NotifyScreenshotsChanged();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            Log.Error("Save as failed", ex);
+            AlertWindow.Tell(this, L.T("Editor.SaveFailed"), ex.Message);
+            return false;
+        }
     }
 
     private void DeleteShot()

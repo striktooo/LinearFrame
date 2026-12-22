@@ -5,6 +5,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using LinearFrame.Core;
 using LinearFrame.Imaging;
 using LinearFrame.UI;
@@ -143,6 +144,11 @@ public partial class VideoEditor : UserControl
         _dirty = _snapped = false;
         _cts = new CancellationTokenSource();
         _loaded = clip.Path;
+        // nothing is kept of a file edited in this window before: not its pictures, and not its keyframes either - a quick
+        // cut of this one would have been copied at the other one's
+        _keyframes = null;
+        _reordered = true;
+        Timeline.Clear();
         _f = Math.Clamp(mpv.TimePos, 0, clip.Duration);
         _playing = false;
         _hold = -1;
@@ -239,7 +245,7 @@ public partial class VideoEditor : UserControl
             var clip = _p.Clips[0];
             var (k, t) = _p.EToClip(_p.FToE(_f).E);
             if (k != 0) t = 0;
-            if (_loaded != clip.Path) _mpv.Command("loadfile", clip.Path, "replace", "-1", $"start={N(t)},pause=yes");
+            if (_loaded != clip.Path) _mpv.Open(clip.Path, $"start={N(t)},pause=yes");
             else _mpv.CommandAsync("seek", N(t), "absolute+exact");
         }
         _win = null;
@@ -275,7 +281,7 @@ public partial class VideoEditor : UserControl
             _loaded = url;
             _mpv.StopAt = double.NaN;
             _scrub.Jumped(e);
-            _mpv.Command("loadfile", url, "replace", "-1", $"start={N(e)},pause={(_playing && hold < 0 && !_scrubbing ? "no" : "yes")}");
+            _mpv.Open(url, $"start={N(e)},pause={(_playing && hold < 0 && !_scrubbing ? "no" : "yes")}");
         }
         else SeekExact(e);
         _hold = hold;
@@ -601,7 +607,7 @@ public partial class VideoEditor : UserControl
             {
                 _lastBlurCheck = now;
                 var (ck, ct) = _p.EToClip(_p.FToE(_f).E);
-                _win.SetBackdropImage(Timeline.Thumbnail(ck, ct));
+                _win.SetBackdropImage(Timeline.Thumbnail(_p.Clips[ck], ct));
             }
         }
         UpdatePlayhead();
@@ -688,7 +694,7 @@ public partial class VideoEditor : UserControl
             var frame = EditProject.FrameRect(c, _canvas.Width, _canvas.Height);
             frame.Offset(_canvas.X, _canvas.Y);
             var vis = Rect.Intersect(Rect.Intersect(v, frame), _canvas);
-            var blur = c.Background == CanvasBackground.Blur ? Timeline.Thumbnail(k, t) : null;
+            var blur = c.Background == CanvasBackground.Blur ? Timeline.Thumbnail(clip, t) : null;
             _win.SetPreviewFrame(_canvas, vis, v, clipAspect, blur);
         }
         UpdateLayer(force: true);
@@ -827,38 +833,52 @@ public partial class VideoEditor : UserControl
             {
                 int bins = (int)Math.Clamp(clip.Duration * 40, 200, 40000);
                 var w = await Ffmpeg.Waveform(clip.Path, bins, clip.Duration, ct);
-                if (w != null && !ct.IsCancellationRequested) await Dispatcher.InvokeAsync(() => { Timeline.SetWaveform(k, w); UpdateEditWave(); });
+                if (w != null && !ct.IsCancellationRequested) await Dispatcher.InvokeAsync(() => { Timeline.SetWaveform(clip, w); UpdateEditWave(); });
             }, ct));
-        if (clip.HasVideo)
-        {
-            double dpi = VisualTreeHelper.GetDpi(this).DpiScaleX;
-            int h = (int)Math.Round(50 * dpi);
-            int n = (int)Math.Clamp(Math.Ceiling(clip.Duration / 1.5), 6, 48);
-            var gate = new SemaphoreSlim(3);
-            for (int i = 0; i < n; i++)
-            {
-                double t = clip.Duration * (i + 0.5) / n;
-                tasks.Add(Task.Run(async () =>
-                {
-                    await gate.WaitAsync(ct);
-                    try
-                    {
-                        var bmp = await Ffmpeg.Frame(clip.Path, t, h, ct);
-                        if (bmp != null && !ct.IsCancellationRequested)
-                            await Dispatcher.InvokeAsync(() =>
-                            {
-                                bool first = !Timeline.HasThumbnails(k);
-                                Timeline.AddThumbnail(k, t, bmp);
-                                if (first && _p.Canvas.Background == CanvasBackground.Blur) UpdateFrame();
-                            });
-                    }
-                    finally { gate.Release(); }
-                }, ct));
-            }
-        }
+        if (clip.HasVideo) tasks.Add(LoadStrip(clip, ct));
         try { await Task.WhenAll(tasks); }
         catch (OperationCanceledException) { }
         catch (Exception ex) { Log.Error("Editor assets", ex); }
+    }
+
+    /// <summary>
+    /// The film strip: every picture from the nearest keyframe first - the whole strip is there in a moment - and then
+    /// exact ones wherever a keyframe served two pictures.
+    /// </summary>
+    private async Task LoadStrip(EditClip clip, CancellationToken ct)
+    {
+        int h = (int)Math.Round(50 * VisualTreeHelper.GetDpi(this).DpiScaleX);
+        int n = (int)Math.Clamp(Math.Ceiling(clip.Duration / 1.5), 6, 48);
+        var times = Enumerable.Range(0, n).Select(i => clip.Duration * (i + 0.5) / n).ToArray();
+        var sw = Stopwatch.StartNew();
+        long began = 0;
+        void Show(int i, BitmapSource bmp) => Dispatcher.InvokeAsync(() =>
+        {
+            if (ct.IsCancellationRequested) return;
+            bool first = !Timeline.HasThumbnails(clip);
+            if (first) began = sw.ElapsedMilliseconds;
+            Timeline.AddThumbnail(clip, times[i], bmp);
+            if (first && _p.Canvas.Background == CanvasBackground.Blur) UpdateFrame();
+        });
+        var exact = await Ffmpeg.Strip(clip.Path, times, h, Math.Max(clip.Width, clip.Height), Show, ct);
+        long quick = sw.ElapsedMilliseconds;
+        // neighbours in one pass - unless they are far apart (a long film in which little moves), where each is found sooner
+        // from the keyframe before it
+        double step = clip.Duration / n;
+        var runs = new List<(int First, int Count)>();
+        foreach (int i in exact)
+        {
+            if (step <= 3 && runs.Count > 0 && runs[^1].First + runs[^1].Count == i) runs[^1] = (runs[^1].First, runs[^1].Count + 1);
+            else runs.Add((i, 1));
+        }
+        using var gate = new SemaphoreSlim(3);
+        await Task.WhenAll(runs.Select(async run =>
+        {
+            await gate.WaitAsync(ct);
+            try { await Ffmpeg.Row(clip.Path, times[run.First], step, run.Count, h, (i, bmp) => Show(run.First + i, bmp), ct); }
+            finally { gate.Release(); }
+        }));
+        Log.Info($"Film strip: filled after {began} ms, {n} pictures in {quick} ms, {exact.Count} of them made exact by {sw.ElapsedMilliseconds} ms");
     }
 
     private async void LoadKeyframes()
@@ -1156,7 +1176,7 @@ public partial class VideoEditor : UserControl
             if (!_loaded.StartsWith("%raw%", StringComparison.Ordinal) || !_loaded.EndsWith(clip.Path, StringComparison.Ordinal))
             {
                 _loaded = "%raw%" + clip.Path;
-                _mpv.Command("loadfile", clip.Path, "replace", "-1", $"start={N(t)},pause=yes");
+                _mpv.Open(clip.Path, $"start={N(t)},pause=yes");
             }
             else MpvSeek(t, final: false);
             return;
@@ -1269,6 +1289,7 @@ public partial class VideoEditor : UserControl
                 Title = L.T("Edit.ImagePick"),
                 Filter = $"{L.T("Edit.ImageFilter")}|{string.Join(";", MediaFormats.Images.Select(x => "*" + x))}|{L.T("Player.FilterAny")}|*.*",
                 InitialDirectory = File.Exists(_lastImage) ? Path.GetDirectoryName(_lastImage) : Directory.Exists(pictures) ? pictures : null,
+                RestoreDirectory = true,
             };
             if (dlg.ShowDialog(_win) != true) return;
             path = dlg.FileName;
@@ -1550,6 +1571,7 @@ public partial class VideoEditor : UserControl
             Title = L.T("Edit.BannerPick"),
             Filter = L.T("Edit.BannerFilter") + "|*.mov;*.webm;*.mp4;*.mkv;*.gif;*.apng|" + L.T("Player.FilterAny") + "|*.*",
             InitialDirectory = File.Exists(last) ? Path.GetDirectoryName(last) : Directory.Exists(downloads) ? downloads : null,
+            RestoreDirectory = true,
         };
         return dlg.ShowDialog(_win) == true ? dlg.FileName : null;
     }
@@ -1694,6 +1716,7 @@ public partial class VideoEditor : UserControl
             Title = L.T("Edit.ClipPick"),
             Filter = $"{L.T("Player.FilterVideo")}|{string.Join(";", MediaFormats.Video.Select(x => "*" + x))}|{L.T("Player.FilterAny")}|*.*",
             InitialDirectory = Path.GetDirectoryName(_p.Clips[^1].Path),
+            RestoreDirectory = true,
         };
         if (dlg.ShowDialog(_win) != true) return;
         var clip = await ClipProbe.ProbeAsync(dlg.FileName);
@@ -1736,6 +1759,17 @@ public partial class VideoEditor : UserControl
     internal EditOverlay? TestDuplicate() { DuplicateSelection(); return _sel; }
     internal void TestDelete() => DeleteSelection();
     internal void TestUndo() => Undo();
+    internal int TestUndoSteps => _undo.Count;
+    internal Task TestSave() => Save(replace: false);
+    /// <summary>For the pictures of the interface: as it looks while a film is being written.</summary>
+    internal void TestShowSaving(double part)
+    {
+        SaveButtons.Visibility = Visibility.Collapsed;
+        SaveProgress.Visibility = Visibility.Visible;
+        SaveFill.Width = 150 * part;
+    }
+    internal bool TestSaving => _saving;
+    internal double[]? TestKeyframes => _keyframes;
     /// <summary>The banner's picture is on screen, and the two windows over the video: the banner's and the one with captions and pictures.</summary>
     internal bool TestBannerShown => _sprite?.Visible ?? false;
     internal (IntPtr Banner, IntPtr Layer) TestWindows => (_sprite?.Handle ?? IntPtr.Zero, _ov?.Handle ?? IntPtr.Zero);
@@ -1866,7 +1900,13 @@ public partial class VideoEditor : UserControl
     /// <summary>Leaving with changes asks first (nothing is lost by a slip of the Esc key).</summary>
     internal bool ConfirmLeave()
     {
-        if (_saving) return false;
+        if (_saving)
+        {
+            // the film is being written: leaving would mean stopping that first (the edit stays open, as it was)
+            if (_saveCts is { IsCancellationRequested: false }
+                && AlertWindow.Ask(Window.GetWindow(this), L.T("Edit.StopSave"), L.T("Edit.StopSaveText"), L.T("Edit.StopSaveYes"), L.T("Edit.StopSaveNo"), icon: "film", dark: true)) StopSaving();
+            return false;
+        }
         if (!_dirty || _undo.Count == 0) return true;
         if (_playing) TogglePlay();
         return AlertWindow.Ask(Window.GetWindow(this), L.T("Edit.Discard"), L.T("Edit.DiscardText"), L.T("Common.Discard"), dark: true);
@@ -1874,6 +1914,27 @@ public partial class VideoEditor : UserControl
 
     private void SaveNew_Click(object sender, RoutedEventArgs e) => _ = Save(replace: false);
     private void Replace_Click(object sender, RoutedEventArgs e) => _ = Save(replace: true);
+
+    private CancellationTokenSource? _saveCts;
+
+    /// <summary>The × beside the progress bar: the export is called off, the edit stays open as it was.</summary>
+    private void SaveStop_Click(object sender, RoutedEventArgs e) => StopSaving();
+
+    private void StopSaving()
+    {
+        SaveStop.IsEnabled = false;
+        _saveCts?.Cancel();
+    }
+
+    /// <summary>What a stopped or failed export has written so far (FFmpeg may hold the file for a moment longer).</summary>
+    private static async Task DeleteUnfinished(string file)
+    {
+        for (int i = 0; i < 30 && File.Exists(file); i++)
+        {
+            try { File.Delete(file); return; }
+            catch { await Task.Delay(100); }
+        }
+    }
 
     private async Task Save(bool replace)
     {
@@ -1891,9 +1952,14 @@ public partial class VideoEditor : UserControl
         SaveButtons.Visibility = Visibility.Collapsed;
         SaveProgress.Visibility = Visibility.Visible;
         SaveFill.Width = 0;
+        SaveStop.IsEnabled = true;
+        using var stop = new CancellationTokenSource();
+        _saveCts = stop;
         try
         {
-            var (ok, err) = await EditExport.SaveAsync(p, output, _keyframes, _reordered, new Progress<double>(v => SaveFill.Width = 150 * v), CancellationToken.None);
+            var (ok, err) = await EditExport.SaveAsync(p, output, _keyframes, _reordered, new Progress<double>(v => SaveFill.Width = 150 * v), stop.Token);
+            if (stop.IsCancellationRequested) return;
+            SaveStop.IsEnabled = false; // the file is complete: from here on it goes through
             if (!ok)
             {
                 AlertWindow.Tell(_win, L.T("Edit.SaveFailed"), err ?? "", dark: true);
@@ -1924,6 +1990,7 @@ public partial class VideoEditor : UserControl
             try { File.SetCreationTime(target, created); } catch { /* not important */ }
             Finished?.Invoke(target, true);
         }
+        catch (OperationCanceledException) { /* stopped by hand */ }
         catch (Exception ex)
         {
             Log.Error("Edit save failed", ex);
@@ -1932,9 +1999,11 @@ public partial class VideoEditor : UserControl
         finally
         {
             _saving = false;
+            _saveCts = null;
             SaveButtons.Visibility = Visibility.Visible;
             SaveProgress.Visibility = Visibility.Collapsed;
-            if (replace && !keepOutput && File.Exists(output)) { try { File.Delete(output); } catch { /* ignore */ } }
+            if (stop.IsCancellationRequested) Log.Info("Edit save stopped by hand");
+            if (stop.IsCancellationRequested || (replace && !keepOutput)) await DeleteUnfinished(output);
         }
     }
 }

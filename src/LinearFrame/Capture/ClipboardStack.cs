@@ -123,11 +123,7 @@ internal static class ClipboardStack
     /// <summary>Screenshots aren't saved to a folder (switched off): a copy for the clipboard set lives in the temp folder.</summary>
     private static string TempCopy(byte[] png)
     {
-        var dir = Path.Combine(Path.GetTempPath(), "LinearFrame", "clipboard");
-        Directory.CreateDirectory(dir);
-        foreach (var old in Directory.EnumerateFiles(dir, "*.png"))
-            try { if (DateTime.Now - System.IO.File.GetLastWriteTime(old) > TimeSpan.FromDays(2)) System.IO.File.Delete(old); } catch { /* in use */ }
-        var path = ImageIO.UniquePath(dir, L.F("Capture.FileName", DateTime.Now), ".png");
+        var path = ImageIO.UniquePath(TempFiles.Folder("clipboard"), L.F("Capture.FileName", DateTime.Now), ".png");
         System.IO.File.WriteAllBytes(path, png);
         return path;
     }

@@ -10,7 +10,7 @@ these independent programs and libraries in the `engine` folder, each under its 
 | **.NET runtime + WPF + Windows Forms** (the app's own copy; unmodified files from Microsoft's .NET distribution) | `runtime/` | MIT — `runtime/dotnet-LICENSE.txt`; its own third-party notices in `runtime/dotnet-ThirdPartyNotices.txt` | https://github.com/dotnet/runtime · https://github.com/dotnet/wpf · https://github.com/dotnet/winforms |
 | **TikTok Sans** SemiBold (caption font of the video editor, embedded) | `LinearFrame.dll` | SIL Open Font License 1.1 — full text in `OFL-TikTokSans.txt` | https://github.com/tiktok/TikTokSans |
 | **ONNX Runtime** 1.32 (runs the text recognition models; Microsoft) | `engine/onnxruntime.dll` | MIT — `engine/onnxruntime-LICENSE.txt`; its own third-party notices in `engine/onnxruntime-ThirdPartyNotices.txt` | https://onnxruntime.ai · NuGet package Microsoft.ML.OnnxRuntime |
-| **PaddleOCR PP-OCRv5** models: text detector (mobile) and Latin-script recogniser (mobile) with its character list, in ONNX form | `engine/ch_PP-OCRv5_det_mobile.onnx`, `engine/latin_PP-OCRv5_rec_mobile.onnx`, `engine/ppocrv5_latin_dict.txt` | Apache-2.0 (PaddlePaddle Authors; ONNX conversion by RapidAI/RapidOCR, Apache-2.0) | https://github.com/PaddlePaddle/PaddleOCR · https://github.com/RapidAI/RapidOCR · license: https://www.apache.org/licenses/LICENSE-2.0 |
+| **PaddleOCR** models in ONNX form: PP-OCRv6 text detector (tiny) and recognisers (tiny, small), PP-OCRv5 recognisers (mobile) for Cyrillic, Greek, Arabic, Korean, Thai, Devanagari, Tamil and Telugu, each with its list of characters. **Changed by LinearFrame:** the weights are stored as 16-bit instead of 32-bit numbers, the lists of characters are taken out of the models' configuration files (`scripts/OcrModels.cs`) | `engine/PP-OCRv6_*.onnx`, `engine/*_PP-OCRv5_mobile_rec.onnx`, `engine/*_rec.txt` | Apache-2.0 (© PaddlePaddle Authors) | https://github.com/PaddlePaddle/PaddleOCR · https://huggingface.co/PaddlePaddle (exact versions: `scripts/fetch-deps.ps1`) · license: https://www.apache.org/licenses/LICENSE-2.0 |
 | **Microsoft Visual C++ runtime** (needed by onnxruntime.dll; app-local copy so nothing has to be installed) | `engine/vcruntime140.dll`, `engine/vcruntime140_1.dll`, `engine/msvcp140.dll`, `engine/msvcp140_1.dll` | Microsoft Visual C++ Redistributable — distributable code under the Visual Studio license terms | https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist |
 
 Notes
@@ -30,7 +30,7 @@ Notes
 * The **Polish emoji names and keywords** used by the emoji search (`Assets/emoji-pl.txt.gz`, built into the app) come from the
   Unicode Common Locale Data Repository (CLDR 49, https://cldr.unicode.org), © Unicode, Inc., Unicode License v3
   (https://www.unicode.org/license.txt).
-* **Text recognition** combines the OCR engine that is part of Windows (Windows.Media.Ocr) with the PaddleOCR PP-OCRv5 models
-  above, run locally by ONNX Runtime, and uses the spelling dictionaries that are part of Windows (ISpellChecker) to restore
-  Polish letters; nothing is downloaded or sent anywhere for it.
+* **Text recognition** runs the PaddleOCR models above locally with ONNX Runtime and uses the spelling dictionaries that are
+  part of Windows (ISpellChecker) to put small slips right; only when the models can't be used does the OCR engine that is part
+  of Windows (Windows.Media.Ocr) take their place. Nothing is downloaded or sent anywhere for it.
 * The exact versions used for a release are listed in that release's notes.

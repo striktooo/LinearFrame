@@ -48,6 +48,7 @@ public static class HdSetup
             status?.Invoke(L.T("Hd.Status.Installing"));
             int code = await RunElevatedAsync("install", inf);
             if (code == Cancelled) return new(false, L.T("Hd.Err.Cancelled"));
+            if (code == Corrupt) return new(false, L.T("Hd.Err.Checksum"));
             if (code != 0) return new(false, L.F("Hd.Err.Install", Describe(code)));
 
             // the screen shows up a moment after the driver has started; Windows puts it on the desktop - take it off again
@@ -88,43 +89,89 @@ public static class HdSetup
     }
 
     private static string DriverDir => Path.Combine(AppPaths.LocalDir, "hd-driver", DriverVersion);
-    private static string SetupLog => Path.Combine(AppPaths.LocalDir, "hd-setup.log");
+    private const string PackageName = "package.zip"; // the downloaded package, kept inside DriverDir
+    private const string SetupLogName = "hd-setup.log";
+    private static string SetupLog => Path.Combine(AppPaths.LocalDir, SetupLogName);
 
     private static string? FindFile(string dir, string name) =>
         Directory.Exists(dir) ? Directory.EnumerateFiles(dir, name, SearchOption.AllDirectories).FirstOrDefault() : null;
 
+    private static bool IsDriverPackage(byte[] zip) =>
+        Convert.ToHexString(SHA256.HashData(zip)).Equals(DriverSha256, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>Downloads the driver package (once), verifies it and unpacks it. Returns the path of its INF.</summary>
     private static async Task<string> FetchDriverAsync()
     {
-        string dir = DriverDir;
-        if (FindFile(dir, "MttVDD.inf") is string ready && FindFile(dir, "MttVDD.dll") != null) return ready;
-
-        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-        http.DefaultRequestHeaders.UserAgent.ParseAdd("LinearFrame");
-        byte[] zip = await http.GetByteArrayAsync(DriverUrl);
-        string hash = Convert.ToHexString(SHA256.HashData(zip));
-        if (!hash.Equals(DriverSha256, StringComparison.OrdinalIgnoreCase))
+        string dir = DriverDir, kept = Path.Combine(dir, PackageName);
+        byte[]? zip = File.Exists(kept) ? await File.ReadAllBytesAsync(kept) : null;
+        if (zip == null || !IsDriverPackage(zip))
         {
-            Log.Warn($"HD setup: driver package hash {hash} does not match");
-            throw new InvalidOperationException(L.T("Hd.Err.Checksum"));
-        }
-
-        if (Directory.Exists(dir)) Directory.Delete(dir, true);
-        Directory.CreateDirectory(dir);
-        string root = Path.GetFullPath(dir) + Path.DirectorySeparatorChar;
-        using (var archive = new ZipArchive(new MemoryStream(zip), ZipArchiveMode.Read))
-        {
-            foreach (var e in archive.Entries)
+            using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            http.DefaultRequestHeaders.UserAgent.ParseAdd("LinearFrame");
+            zip = await http.GetByteArrayAsync(DriverUrl);
+            if (!IsDriverPackage(zip))
             {
-                if (string.IsNullOrEmpty(e.Name)) continue; // folder
-                string target = Path.GetFullPath(Path.Combine(dir, e.FullName));
-                if (!target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) continue; // never outside our folder
-                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-                e.ExtractToFile(target, true);
+                Log.Warn($"HD setup: driver package hash {Convert.ToHexString(SHA256.HashData(zip))} does not match");
+                throw new InvalidOperationException(L.T("Hd.Err.Checksum"));
             }
+            Log.Info($"HD setup: driver {DriverVersion} downloaded and verified ({zip.Length} bytes)");
         }
-        Log.Info($"HD setup: driver {DriverVersion} downloaded and verified ({zip.Length} bytes)");
+        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        Unpack(zip, dir);
+        await File.WriteAllBytesAsync(kept, zip);
         return FindFile(dir, "MttVDD.inf") ?? throw new FileNotFoundException("MttVDD.inf is missing from the driver package");
+    }
+
+    /// <summary>Where each file of a package goes in <paramref name="dir"/> (never outside of it).</summary>
+    private static IEnumerable<(ZipArchiveEntry Entry, string Target)> Files(ZipArchive archive, string dir)
+    {
+        string root = Path.GetFullPath(dir) + Path.DirectorySeparatorChar;
+        foreach (var e in archive.Entries)
+        {
+            if (string.IsNullOrEmpty(e.Name)) continue; // folder
+            string target = Path.GetFullPath(Path.Combine(dir, e.FullName));
+            if (target.StartsWith(root, StringComparison.OrdinalIgnoreCase)) yield return (e, target);
+        }
+    }
+
+    internal static void Unpack(byte[] zip, string dir)
+    {
+        Directory.CreateDirectory(dir);
+        using var archive = new ZipArchive(new MemoryStream(zip), ZipArchiveMode.Read);
+        foreach (var (entry, target) in Files(archive, dir))
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            entry.ExtractToFile(target, true);
+        }
+    }
+
+    /// <summary>Every file of the package lies in the folder just as it is in the package.</summary>
+    internal static bool IsAsUnpacked(byte[] zip, string dir)
+    {
+        using var archive = new ZipArchive(new MemoryStream(zip), ZipArchiveMode.Read);
+        foreach (var (entry, target) in Files(archive, dir))
+        {
+            if (!File.Exists(target) || new FileInfo(target).Length != entry.Length) return false;
+            using var s = entry.Open();
+            if (!SHA256.HashData(s).AsSpan().SequenceEqual(SHA256.HashData(File.ReadAllBytes(target)))) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// Asked by the elevated copy right before it hands a driver to Windows: is this the INF of the pinned package, and is
+    /// everything beside it untouched? The folder belongs to the user, so any program could have changed it meanwhile.
+    /// </summary>
+    private static bool IsPinnedDriver(string inf)
+    {
+        for (var dir = Path.GetDirectoryName(Path.GetFullPath(inf)); dir != null; dir = Path.GetDirectoryName(dir))
+        {
+            string package = Path.Combine(dir, PackageName);
+            if (!File.Exists(package)) continue;
+            byte[] zip = File.ReadAllBytes(package);
+            return IsDriverPackage(zip) && IsAsUnpacked(zip, dir);
+        }
+        return false;
     }
 
     private static async Task<int> RunElevatedAsync(string verb, string argument)
@@ -191,13 +238,17 @@ public static class HdSetup
             code = 1;
         }
         Say($"exit {code}");
-        try { if (logPath != null) File.AppendAllText(logPath, log.ToString()); } catch { /* the log is a nicety */ }
+        // (its own log and nothing else: with admin rights this could write to any file it is told)
+        try { if (logPath != null && Path.GetFileName(logPath) == SetupLogName) File.AppendAllText(logPath, log.ToString()); } catch { /* the log is a nicety */ }
         return code;
     }
+
+    private const int Corrupt = 1392; // ERROR_FILE_CORRUPT
 
     private static int Install(string inf, Action<string> say)
     {
         if (!File.Exists(inf)) { say("INF not found: " + inf); return 2; }
+        if (!IsPinnedDriver(inf)) { say("not the driver LinearFrame comes with, or changed since it was unpacked: " + inf); return Corrupt; }
         say($"install {inf}");
 
         // 1) the driver's settings: one screen, our resolutions (kept if somebody already has their own set-up)
@@ -320,8 +371,21 @@ public static class HdSetup
     /// <summary>Is the driver's device there? (works without admin rights)</summary>
     public static bool DevicePresent() { try { return ForEachDevice(presentOnly: true, null) > 0; } catch { return false; } }
 
-    private static int ForEachDevice(bool presentOnly, Action<IntPtr, SP_DEVINFO_DATA>? action)
+    /// <summary>
+    /// Windows does not know the virtual screen any more - not even as one that is switched off. Only said when the
+    /// question was answered at all (the graphics card is always on that list).
+    /// </summary>
+    public static bool DeviceGone()
     {
+        try { return ForEachDevice(presentOnly: false, null, out int listed) == 0 && listed > 0; }
+        catch { return false; }
+    }
+
+    private static int ForEachDevice(bool presentOnly, Action<IntPtr, SP_DEVINFO_DATA>? action) => ForEachDevice(presentOnly, action, out _);
+
+    private static int ForEachDevice(bool presentOnly, Action<IntPtr, SP_DEVINFO_DATA>? action, out int listed)
+    {
+        listed = 0;
         var cls = DisplayClass;
         IntPtr set = SetupDiGetClassDevs(ref cls, null, IntPtr.Zero, presentOnly ? DIGCF_PRESENT : 0);
         if (set == InvalidHandle) return 0;
@@ -332,6 +396,7 @@ public static class HdSetup
             var buffer = new byte[4096];
             for (int i = 0; SetupDiEnumDeviceInfo(set, i, ref data); i++)
             {
+                listed++;
                 if (!SetupDiGetDeviceRegistryProperty(set, ref data, SPDRP_HARDWAREID, out _, buffer, buffer.Length, out int size)) continue;
                 string ids = Encoding.Unicode.GetString(buffer, 0, Math.Clamp(size, 0, buffer.Length));
                 if (!ids.Split('\0').Any(s => s.Equals(HardwareId, StringComparison.OrdinalIgnoreCase))) continue;

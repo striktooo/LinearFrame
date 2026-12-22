@@ -33,6 +33,7 @@ internal static unsafe class ClipProbe
             Opt("load-scripts", "no");
             Opt("ytdl", "no");
             Opt("sub-auto", "no");
+            Opt("access-references", "no"); // this file only, not what it may point to (see MpvPlayer.Open)
             if (MpvNative.mpv_initialize(ctx) < 0) return null;
             var argv = new[] { "loadfile", path };
             var ptrs = argv.Select(Marshal.StringToCoTaskMemUTF8).Append(IntPtr.Zero).ToArray();

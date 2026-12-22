@@ -40,7 +40,8 @@ A floating thumbnail slides into the corner — click it to edit, drag it straig
 - **Ctrl + C + C** (C twice, Ctrl held) *adds* the shot to the ones already in the clipboard — up to 10 — and one Ctrl+V pastes
   them all into a chat, a mail or a folder. A normal Ctrl+C replaces the clipboard as always; **Ctrl+Shift+Backspace** (or your
   own shortcut) empties it.
-- **T** (or the text button) copies the **text** in the selection instead of the picture — offline, Polish letters included.
+- **T** (or the text button) copies the **text** in the selection instead of the picture — offline, whatever it is written in:
+  Polish or English, Russian, Arabic, Greek, Hindi, Japanese, Korean, Chinese… ([the list](#%EF%B8%8F-pictures-too)).
   A **QR code** in the selection gets a button that opens its link (also on the thumbnail afterwards).
 - Multi-monitor and per-monitor-DPI aware; captures real physical pixels. Arrow keys nudge the selection pixel by pixel.
 
@@ -63,7 +64,7 @@ and puts the window back. The frozen overlay hides all of it; your real monitor,
 ![Editor](docs/images/editor.png)
 
 Arrows, highlighter, pen, text, numbered steps and a **blur/pixelate** tool for
-anything private. Every mark stays editable (move, resize, recolour) with unlimited undo. **Text** is the video editor's caption
+anything private — it can't be worked out again from the squares, not even a short number. Every mark stays editable (move, resize, recolour) with unlimited undo. **Text** is the video editor's caption
 tool itself: TikTok Sans with an outline, a plate or plain, white, black or any colour from the palette, and the iPhone emoji
 gallery; drag a corner to resize — the lines stay as you typed them.
 
@@ -81,21 +82,27 @@ QuickTime-style controls that disappear while you watch, a window that keeps the
 and **copy or save the frame on screen**. Music shows its cover and the **whole song as a waveform** the moment it opens — click or
 drag on it to jump around; cover, title and waveform grow with the window.
 
+**Windows open where you left the last one.** Put a song in the corner of the screen and close it: the next song, film or
+picture opens in that corner, just as far from the edges, whatever size its window needs — on the same monitor, too.
+
 ### 🖼️ Pictures, too
 Open a JPG, PNG, HEIC, WebP… with LinearFrame and it lands in a clean viewer: fitted to the window (never stretched past 100 %),
 the wheel zooms where the cursor is, drag to look around, double-click for actual pixels. Phone photos stand the right way up,
-a screen-sized copy appears instantly and every pixel is decoded only when you zoom in. **← →** walk through the folder,
-**Edit** opens the markup editor.
+a copy as big as you see it appears instantly and every pixel is decoded only when you zoom in. **← →** walk through the
+folder without waiting (the next picture is ready before you ask), **Edit** opens the markup editor.
 
 **Live Text**, like on an iPhone: the text in a picture is recognised in the background — the cursor turns into a text cursor over
 it, drag to select words (a double-click takes the line), **Ctrl+C** copies them, the text button copies everything. A QR code in
 the picture gets a button that opens its link. Neat handwriting is read too; scribbles may not be.
 
-Text recognition is two engines working together, fully offline: screens are read by Windows' own OCR (fast, and it knows Polish
-letters); **photos** — a parcel label, a page shot at an angle, text on a busy background, a number printed up the side of a
-barcode — go to **PaddleOCR PP-OCRv5**, which finds every line at any angle, straightens it and reads it together with Windows'
-engine; line by line the better reading wins, and Polish letters the photo model drops are put back from Windows' own spelling
-dictionary.
+Text recognition runs entirely on your PC, with the models of **PaddleOCR PP-OCRv6**: one finds every line at any angle — in a
+screenshot, on a parcel label, on a page shot from the side, a number printed up the side of a barcode — a quick one reads it,
+and a thorough one takes a second look at every word the first wasn't sure of. There is no language to choose:
+
+- **Latin letters** — Polish, English, German, French, Spanish, Czech, Turkish and the others (Vietnamese only without some of
+  its double accents)
+- **Russian, Ukrainian, Bulgarian, Serbian**… · **Greek** · **Arabic, Persian** (Urdu: short pieces) · **Hindi** · **Tamil** ·
+  **Telugu** · **Thai** · **Korean** · **Japanese** · **Chinese**
 
 ### ✂️ Video editor — cuts, captions, layers, pictures, a banner, any format
 ![Video editor](docs/images/video-editor.png)
@@ -204,7 +211,7 @@ Command line: `LinearFrame.exe video.mp4` · `--trim video.mp4` · `--cut video.
 
 LinearFrame is a single C# / .NET 10 WPF app with a hand-made macOS-style theme (light & dark), talking directly to Win32,
 plus battle-tested engines shipped next to the exe: **mpv** for playback, **FFmpeg** for editing and **ONNX Runtime** with
-PaddleOCR's PP-OCRv5 models for reading text in photos.
+PaddleOCR's models for reading text.
 
 ```mermaid
 flowchart LR
@@ -254,6 +261,22 @@ flowchart LR
   are checked once, when they load.
 - A second start (a file opened from Explorer) only looks for the running copy's lock and hands its command line over with
   `WM_COPYDATA`, before any UI library is loaded — about 0.1 s.
+- Windows reads a program without a signature through before **every** start — 0.4 to 0.6 s for the 100 MB of `ffmpeg.exe`,
+  and a film strip used to need 48 starts — unless that program is running already. So while FFmpeg is wanted now and then, one
+  of them waits for input that never comes (0.2 MB of memory, no processor time; it ends with LinearFrame) and all others are
+  there in 15 ms.
+</details>
+
+<details>
+<summary><b>Text recognition</b></summary>
+
+- Five steps, all on the processor through ONNX Runtime: a detector (PP-OCRv6 tiny) marks every line of text and each one is cut
+  out straight; a quick recogniser (PP-OCRv6 tiny) reads them all and says how sure it is of every letter; words with a letter
+  below 97 % go to a bigger one (PP-OCRv6 small, five times slower, gets ł, ą and ź right); lines it can make nothing of are
+  mostly another script — which one shows in the letters it took them for — and go to that script's own recogniser; small slips
+  (0/O, a lost accent) are put right with Windows' spelling dictionaries.
+- The models' weights are stored as 16-bit numbers: eleven models in 49 MB, with the same readings. They are loaded when they
+  are needed and let go 90 seconds later.
 </details>
 
 <details>
@@ -280,6 +303,9 @@ flowchart LR
 
 - Non-destructive document: original pixels + a *frame* rectangle (crop or extend, may reach beyond the image) + vector annotations.
 - **Background detection**: the dominant colour of a two-pixel ring around the image (5-bit quantised histogram) fills extended areas.
+- **Pixelate** doesn't store what it hides. The usual mosaic - every square the average of what was under it - can be undone
+  where it covers small writing: draw every possible text, pixelate it, see which one matches. Here a square gets only the
+  colour of its wider surroundings and a brightness drawn by lot; the self-test plays the attacker and has to fail.
 - **Export**: the visible part of the screenshot is resampled with a separable, multi-threaded **Lanczos-3** filter with
   **anti-ringing** (no halos around UI edges), then every annotation is re-drawn as vectors at the target resolution — arrows
   and text stay razor sharp even at 8K. 16:9 frames land exactly on 1920×1080 / 2560×1440 / 3840×2160 / 7680×4320.
@@ -345,6 +371,8 @@ flowchart LR
 | Ctrl+Shift+4 → overlay on screen | **~75–130 ms** (monitor under the cursor), ~250 ms for all three |
 | First film after a restart | window with its first picture after **~0.2 s** — like every later one |
 | A file opened from Explorer | ~0.1 s until the running app has it |
+| A song opened → its whole waveform (3½ min MP3) | **~0.3 s** |
+| A film opened in the editor → its film strip (1 min of 1080p60) | full after **~0.7 s**, every picture exact after ~5 s |
 | 1080p30 H.264 playback, controls hidden | **~0.6 % of total CPU** (≈10 % of one core, hardware decoding) |
 | Lossless cut-out of a 10 s clip | ~2–3 s, clean decode |
 | 520×300 screenshot → 8K export | ~2.4 s resample + ~2 s PNG |
@@ -368,7 +396,7 @@ Requirements: Windows 10/11 and the [.NET 10 SDK](https://dotnet.microsoft.com/d
 ```powershell
 git clone https://github.com/striktooo/LinearFrame
 cd LinearFrame
-pwsh scripts/fetch-deps.ps1            # downloads libmpv + ffmpeg into ./deps
+pwsh scripts/fetch-deps.ps1            # downloads libmpv, ffmpeg, the text models and the current .NET into ./deps
 dotnet run --project src/LinearFrame   # run it
 pwsh ./build.ps1                       # dist/LinearFrame-<version>-win-x64.zip
 ```

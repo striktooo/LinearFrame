@@ -238,8 +238,8 @@ public sealed unsafe class MpvPlayer : IDisposable
             Opt("gpu-shader-cache-dir", shaders);
         }
         catch { /* no cache then */ }
-        // developer override: LF_MPV_OPTS="vo=gpu;hwdec=no"
-        foreach (var kv in (Environment.GetEnvironmentVariable("LF_MPV_OPTS") ?? "").Split(';', StringSplitOptions.RemoveEmptyEntries))
+        // developer override (test copies only): LF_MPV_OPTS="vo=gpu;hwdec=no"
+        foreach (var kv in (AppPaths.IsTestCopy ? Environment.GetEnvironmentVariable("LF_MPV_OPTS") ?? "" : "").Split(';', StringSplitOptions.RemoveEmptyEntries))
         {
             int eq = kv.IndexOf('=');
             if (eq > 0) Opt(kv[..eq], kv[(eq + 1)..]);
@@ -405,6 +405,20 @@ public sealed unsafe class MpvPlayer : IDisposable
     private void Post(Action a) => _ui.BeginInvoke(DispatcherPriority.Normal, new Action(() => { if (!_quit) a(); }));
 
     // ------------------------------------------------------------------ API (any thread)
+
+    /// <summary>
+    /// Opens a file: that file, and nothing it points to. mpv looks at what a file holds, not at its name - a "song" that
+    /// is in truth a list of internet addresses, or of files on somebody's server, would have them all opened, telling
+    /// whoever runs that server who you are. Only a file that says by its name that it is a list may be one, and the
+    /// editor's own time line (edl://) is made of files that were looked at before.
+    /// </summary>
+    public int Open(string path, string? options = null) => Command("loadfile", path, "replace", "-1", OpenOptions(path, options));
+
+    internal static string OpenOptions(string path, string? options = null)
+    {
+        bool list = path.StartsWith("edl://", StringComparison.Ordinal) || MediaFormats.IsPlaylist(path);
+        return $"access-references={(list ? "yes" : "no")}{(options != null ? "," + options : "")}";
+    }
 
     public int Command(params string[] args) => RunCommand(args, async: false);
     public int CommandAsync(params string[] args) => RunCommand(args, async: true);

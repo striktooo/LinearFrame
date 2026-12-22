@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
+using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using LinearFrame.Capture;
 using LinearFrame.Core;
@@ -39,7 +40,7 @@ public partial class ImageViewerWindow : Window
     // sight and closes again - the first photo you open finds the window and the picture decoders already loaded.
     private bool _rehearsal;
     private Action<string>? _rehearsed;
-    private long _askedAt;
+    private long _askedAt, _openedAt, _decodedAt;
     private bool _timed;
 
     /// <summary>Opens <paramref name="picture"/> in a window nobody sees; <paramref name="done"/> gets one line on how it went.</summary>
@@ -76,18 +77,29 @@ public partial class ImageViewerWindow : Window
         grid.Children.Insert(grid.Children.IndexOf(View) + 1, _live);
         Activated += (_, _) => ReloadIfChanged();
         SizeChanged += (_, _) => UpdateCompact();
+        FileWindows.Watch(this, resized =>
+        {
+            if (_rehearsal) return;
+            FileWindows.Remember(new System.Windows.Interop.WindowInteropHelper(this).Handle, "a picture", !resized ? null : (f, spot) =>
+            {
+                f.PictureWidth = spot.Width / spot.Scale;
+                f.PictureHeight = spot.Height / spot.Scale;
+            });
+        });
         Closed += (_, _) =>
         {
             _loadId++;
+            _ahead.Clear();
             View.Clear();
             Memory.TrimSoon();
         };
     }
 
     /// <summary>Shows a picture (the window sizes itself to it the first time).</summary>
-    public void Open(string path, ImageIO.ImageInfo? info = null)
+    public void Open(string path, ImageIO.ImageInfo? info = null, long askedAt = 0)
     {
-        _askedAt = Environment.TickCount64;
+        _openedAt = Environment.TickCount64;
+        _askedAt = askedAt != 0 ? askedAt : _openedAt;
         _timed = false;
         if (!_shown)
         {
@@ -102,11 +114,25 @@ public partial class ImageViewerWindow : Window
     /// <summary>
     /// First opening: the picture as big as it is (at most ~80 % of the screen), in a window never smaller than a
     /// comfortable ~45 % of the screen - a tiny icon doesn't get a tiny window, a 50 MP photo doesn't cover everything.
+    /// Once you have moved or resized a window: where you put the last one, as big as you made it (<see cref="FileWindows"/>).
     /// </summary>
     private void SizeTo(ImageIO.ImageInfo? info)
     {
-        var work = WindowHelper.WorkAreaAtCursor(out double scale);
-        double sw = work.Width / scale, sh = work.Height / scale;
+        double at = 1; // (the scaling of the screen that was chosen)
+        var r = FileWindows.Place(this, IntPtr.Zero, appearing: true, plain: _rehearsal, (area, scale) =>
+        {
+            at = scale;
+            var (w, h) = SizeFor(info, area.Width / scale, area.Height / scale, scale);
+            return ((int)(w * scale), (int)(h * scale));
+        });
+        WindowHelper.PlaceAt(this, r, at);
+    }
+
+    /// <summary>The window's size (units) on a screen with this much room.</summary>
+    private (double W, double H) SizeFor(ImageIO.ImageInfo? info, double sw, double sh, double scale)
+    {
+        if (!_rehearsal && App.Instance?.Settings.Files is { PictureWidth: > 0, PictureHeight: > 0 } f)
+            return (Math.Clamp(f.PictureWidth, MinWidth, Math.Max(MinWidth, sw)), Math.Clamp(f.PictureHeight, MinHeight, Math.Max(MinHeight, sh)));
         double maxW = sw * 0.80, maxH = sh * 0.86 - 46;
         double minW = Math.Min(maxW, Math.Max(720, sw * 0.45)), minH = Math.Min(maxH, Math.Max(460, sh * 0.48));
         double w = minW, h = minH;
@@ -117,7 +143,7 @@ public partial class ImageViewerWindow : Window
             w = Math.Clamp(pw * k, minW, maxW);
             h = Math.Clamp(ph * k, minH, maxH);
         }
-        WindowHelper.PlaceCentered(this, w, h + 46);
+        return (Math.Min(w, sw * 0.96), Math.Min(h + 46, sh * 0.94));
     }
 
     // ------------------------------------------------------------------ loading
@@ -148,7 +174,7 @@ public partial class ImageViewerWindow : Window
         _shownAt = now;
         _path = path;
         _info = null;
-        _full = _fullLoading = false;
+        _full = _fullLoading = _loading = false;
         Title = $"{Path.GetFileName(path)} — LinearFrame";
         TitleText.Text = Path.GetFileName(path);
         InfoText.Text = "";
@@ -159,16 +185,27 @@ public partial class ImageViewerWindow : Window
         int side = PreviewSide();
         ImageIO.ImageInfo? info = null;
         BitmapSource? bmp = null;
-        try
+        bool small = false;
+        if (_ahead.Remove(path, out var ready) && ready.Stamp == _stamp) (info, bmp, small) = (ready.Info, ready.Bmp, ready.Small);
+        else
         {
-            (info, bmp) = await Task.Run<(ImageIO.ImageInfo?, BitmapSource?)>(() =>
+            _loading = true;
+            var room = ViewPixels();
+            try
             {
-                var i = known ?? ImageIO.Probe(path);
-                return i == null ? (null, null) : (i, ImageIO.Decode(path, i, side));
-            });
+                (info, bmp, small) = await Task.Run<(ImageIO.ImageInfo?, BitmapSource?, bool)>(() =>
+                {
+                    var i = known ?? ImageIO.Probe(path);
+                    if (i == null) return (null, null, false);
+                    var (b, s) = DecodeSeen(path, i, room, side);
+                    _decodedAt = Environment.TickCount64;
+                    return (i, b, s);
+                });
+            }
+            catch (Exception ex) { Log.Warn($"Viewer: {Path.GetFileName(path)} could not be decoded: {ex.Message}"); }
+            if (id != _loadId) return; // the next picture was asked for meanwhile
+            _loading = false;
         }
-        catch (Exception ex) { Log.Warn($"Viewer: {Path.GetFileName(path)} could not be decoded: {ex.Message}"); }
-        if (id != _loadId) return; // the next picture was asked for meanwhile
 
         if (_rehearsal)
         {
@@ -187,24 +224,111 @@ public partial class ImageViewerWindow : Window
         }
         _info = info;
         _full = bmp.PixelWidth >= info.ShownWidth;
+        _biggerComes = small;
         View.SetPicture(bmp, info.ShownWidth, info.ShownHeight, info.HasAlpha);
         InfoText.Text = $"{info.ShownWidth} × {info.ShownHeight}";
         if (!_timed)
         {
             // (one line per opened file - walking on through the folder with the arrow keys is not timed)
             _timed = true;
-            Log.Info($"Picture shown {Environment.TickCount64 - _askedAt} ms after it was asked for ({info.ShownWidth}x{info.ShownHeight})");
+            Log.Info($"Picture shown {Environment.TickCount64 - _askedAt} ms after it was asked for ({info.ShownWidth}x{info.ShownHeight}; window there after {_openedAt - _askedAt}, asked to decode after {now - _askedAt}, decoded after {_decodedAt - _askedAt} ms)");
         }
-        ReadText(id, bmp, info, flipping);
+        LookAhead(id);
+        if (small)
+        {
+            // What is on the screen has just the pixels that are seen. The copy for the full screen, for zooming in and for
+            // reading its text follows at once - unless the picture is only being passed by.
+            try
+            {
+                if (flipping) await Task.Delay(300);
+                if (id != _loadId) return;
+                bmp = await Task.Run(() => ImageIO.Decode(path, info, side));
+            }
+            catch (Exception ex) { Log.Warn($"Viewer: {Path.GetFileName(path)}: the bigger copy: {ex.Message}"); }
+            if (id != _loadId) return;
+            _biggerComes = false;
+            if (!_full)
+            {
+                _full = bmp.PixelWidth >= info.ShownWidth;
+                View.Upgrade(bmp);
+            }
+        }
+        ReadText(id, path, bmp, info, flipping);
         if (View.WantsMorePixels) LoadFull();
         Memory.TrimSoon(4000); // the previous picture's pixels go back
     }
 
+    // ---- as many pixels as are seen, and the neighbours ahead of time
+
+    private bool _loading;       // the picture asked for is being decoded
+    private bool _biggerComes;   // the screen-sized copy is on its way
+
+    /// <summary>The room for the picture, in screen pixels (the window has its size before it is laid out).</summary>
+    private Size ViewPixels()
+    {
+        double k = VisualTreeHelper.GetDpi(this).DpiScaleX;
+        if (View.ActualWidth > 0 && View.ActualHeight > 0) return new Size(View.ActualWidth * k, View.ActualHeight * k);
+        return Native.GetClientRect(new System.Windows.Interop.WindowInteropHelper(this).Handle, out var r) && r.Width > 0
+            ? new Size(r.Width, Math.Max(1, r.Height - 46 * k)) : default;
+    }
+
     /// <summary>
-    /// Live Text: the picture's text and QR codes are read in the background (the screen-sized copy is plenty for that);
-    /// then text can be selected right on the picture and codes get a button.
+    /// The picture with as many pixels as are seen of it: a big JPEG shrinks while it is decoded, so that takes a third of
+    /// the time of the screen-sized copy (<paramref name="side"/>). When there is little to gain, that one right away.
     /// </summary>
-    private async void ReadText(int id, BitmapSource bmp, ImageIO.ImageInfo info, bool flipping)
+    private static (BitmapSource Bmp, bool Small) DecodeSeen(string path, ImageIO.ImageInfo info, Size room, int side)
+    {
+        int longer = Math.Max(info.Width, info.Height);
+        double zoom = room.Width < 1 ? 1 : Math.Min(1, Math.Min(room.Width / info.ShownWidth, room.Height / info.ShownHeight));
+        int seen = (int)Math.Ceiling(longer * zoom * 1.01);
+        bool small = longer > 1600 && seen * 1.6 < Math.Min(longer, side);
+        return (ImageIO.Decode(path, info, small ? seen : side), small);
+    }
+
+    private sealed record Ahead(ImageIO.ImageInfo Info, BitmapSource Bmp, bool Small, DateTime Stamp);
+    private readonly Dictionary<string, Ahead> _ahead = new(StringComparer.OrdinalIgnoreCase);
+    private int _direction = 1; // the way through the folder: forwards or back
+
+    internal int TestAhead => _ahead.Count;
+
+    /// <summary>The pictures before and after this one, as big as they will be seen: ← and → show them at once.</summary>
+    private async void LookAhead(int id)
+    {
+        int i = Index;
+        if (i < 0 || _rehearsal) return;
+        var next = new[] { i + _direction, i - _direction }.Where(j => j >= 0 && j < _folder.Count).Select(j => _folder[j]).ToList();
+        foreach (var gone in _ahead.Keys.Where(k => !next.Contains(k, StringComparer.OrdinalIgnoreCase)).ToList()) _ahead.Remove(gone);
+        var room = ViewPixels();
+        if (room.Width * room.Height > 9_000_000) return; // (8K: 33 MB apiece)
+        int side = PreviewSide();
+        foreach (var path in next)
+        {
+            if (_ahead.ContainsKey(path)) continue;
+            Ahead? a = null;
+            try
+            {
+                a = await Task.Run(() =>
+                {
+                    var stamp = File.GetLastWriteTimeUtc(path);
+                    if (ImageIO.Probe(path) is not { } info) return null;
+                    var (bmp, small) = DecodeSeen(path, info, room, side);
+                    return new Ahead(info, bmp, small, stamp);
+                });
+            }
+            catch { /* said when it is really asked for */ }
+            if (id != _loadId) return;
+            if (a != null) _ahead[path] = a;
+        }
+    }
+
+    /// <summary>Small print on a photo is read from a copy at least this big (its longer side), however small the screen.</summary>
+    private const int ReadSide = 3600;
+
+    /// <summary>
+    /// Live Text: the picture's text and QR codes are read in the background (the copy for a 4K screen is plenty for that;
+    /// the one for a smaller screen isn't); then text can be selected right on the picture and codes get a button.
+    /// </summary>
+    private async void ReadText(int id, string path, BitmapSource bmp, ImageIO.ImageInfo info, bool flipping)
     {
         _liveCts?.Cancel();
         var cts = _liveCts = new CancellationTokenSource();
@@ -216,17 +340,24 @@ public partial class ImageViewerWindow : Window
             // stop on is read - the ones passed by used to be started, cancelled and thrown away one after another.
             if (flipping) await Task.Delay(350, cts.Token);
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            var (text, codes) = await Task.Run(() =>
+            var (text, codes, width) = await Task.Run(() =>
             {
-                var px = PixelBuffer.FromBitmap(bmp);
+                var copy = bmp;
+                if (copy.PixelWidth < info.ShownWidth && Math.Max(copy.PixelWidth, copy.PixelHeight) < ReadSide)
+                {
+                    try { copy = ImageIO.Decode(path, info, ReadSide); }
+                    catch (Exception ex) { Log.Warn("Live Text: the smaller copy is read: " + ex.Message); }
+                    cts.Token.ThrowIfCancellationRequested();
+                }
+                var px = PixelBuffer.FromBitmap(copy);
                 var codes = QrReader.Read(px);
                 cts.Token.ThrowIfCancellationRequested();
                 var text = TextRecognizer.Recognize(px, cts.Token);
-                return (text, codes);
+                return (text, codes, px.Width);
             }, cts.Token);
             if (id != _loadId || cts.IsCancellationRequested) return;
-            // the copy on screen may be smaller than the picture: positions are in the picture's own pixels
-            double k = info.ShownWidth / (double)Math.Max(1, bmp.PixelWidth);
+            // the copy that was read may be smaller than the picture: positions are in the picture's own pixels
+            double k = info.ShownWidth / (double)Math.Max(1, width);
             Rect S(Rect r) => new(r.X * k, r.Y * k, r.Width * k, r.Height * k);
             var scaled = text == null ? null : new OcrText(text.Lines.Select(l => new OcrLine(l.Words.Select(w => new OcrWord(w.Text, S(w.Box))).ToList())).ToList());
             var scaledCodes = codes.Select(c => c with { Corners = c.Corners.Select(p => new Point(p.X * k, p.Y * k)).ToArray() }).ToList();
@@ -306,6 +437,7 @@ public partial class ImageViewerWindow : Window
             if (!t.IsCompletedSuccessfully || !string.Equals(dir, _folderDir, StringComparison.OrdinalIgnoreCase)) return;
             _folder = t.Result;
             UpdateNav();
+            if (_info != null) LookAhead(_loadId);
         }));
     }
 
@@ -323,6 +455,7 @@ public partial class ImageViewerWindow : Window
     {
         int i = Index;
         if (i < 0) return;
+        _direction = Math.Sign(delta);
         for (int j = i + delta; j >= 0 && j < _folder.Count; j += delta)
         {
             if (File.Exists(_folder[j])) { ShowPicture(_folder[j], null); return; }
@@ -337,7 +470,7 @@ public partial class ImageViewerWindow : Window
     private void OnViewChanged()
     {
         UpdateZoomText();
-        if (View.WantsMorePixels) LoadFull();
+        if (View.WantsMorePixels && !_biggerComes) LoadFull();
     }
 
     private void UpdateZoomText() => ZoomText.Text = View.HasPicture ? $"{Math.Round(View.Zoom * 100)}%" : "";
@@ -393,8 +526,9 @@ public partial class ImageViewerWindow : Window
         bool handled = true;
         switch (e.Key)
         {
-            case Key.Left: case Key.PageUp: Step(-1); break;
-            case Key.Right: case Key.PageDown: Step(1); break;
+            // (held down: as fast as the pictures come, instead of asking for the next before one was seen)
+            case Key.Left: case Key.PageUp: if (!e.IsRepeat || !_loading) Step(-1); break;
+            case Key.Right: case Key.PageDown: if (!e.IsRepeat || !_loading) Step(1); break;
             case Key.Home when _folder.Count > 0: if (_folder[0] != _path) ShowPicture(_folder[0], null); break;
             case Key.End when _folder.Count > 0: if (_folder[^1] != _path) ShowPicture(_folder[^1], null); break;
             case Key.OemPlus: case Key.Add: View.ZoomBy(1.25); break;

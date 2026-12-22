@@ -1,4 +1,9 @@
+using System.Runtime.InteropServices;
 using LinearFrame.Core;
+
+// The libraries of Windows come from Windows' own folder - never from a file of the same name that lies beside
+// LinearFrame.exe (somebody may run it right out of "Downloads").
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
 
 namespace LinearFrame;
 
@@ -24,15 +29,40 @@ internal static class Program
         return Ours(typeof(object)) && Ours(typeof(System.Windows.Window)) ? 0 : 3;
     }
 
+    /// <summary>The command line, file names in full.</summary>
+    internal static string[] Args { get; private set; } = Array.Empty<string>();
+
+    /// <summary>
+    /// A file opened from Explorer starts LinearFrame in that file's folder. It must not stay there: Windows also looks
+    /// for programs and libraries in the current folder, and the folder could not be deleted, nor its USB stick be
+    /// taken out, for as long as LinearFrame sits in the tray.
+    /// </summary>
+    internal static void LeaveFolder()
+    {
+        try { Environment.CurrentDirectory = AppContext.BaseDirectory; } catch { /* stays where it is */ }
+    }
+
+    private static void CompleteFileNames(string[] args)
+    {
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (args[i].StartsWith("--") && !File.Exists(args[i])) continue;
+            try { args[i] = Path.GetFullPath(args[i]); } catch { /* not a file name */ }
+        }
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
+        Native.SetDllDirectory(""); // = libraries are not looked for in the current folder
         if (args.Length == 1 && args[0] == "--runtime-check") return RuntimeCheck();
         StartupTrace.Begin();
-        if (!IsStandaloneCommand(args) && SingleInstance.RunsAlready())
+        Args = args;
+        if (!IsStandaloneCommand(args))
         {
-            SingleInstance.HandOver(args);
-            return 0;
+            CompleteFileNames(args);
+            LeaveFolder();
+            if (SingleInstance.RunsAlready() && SingleInstance.HandOver(Args)) return 0;
         }
         StartupTrace.Mark("runtime");
         var app = new App();

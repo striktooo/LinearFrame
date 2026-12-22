@@ -34,12 +34,26 @@ public static class WindowHelper
         w.Closed += (_, _) => Unseen.Remove(w);
     }
 
+    /// <summary>For the checks' messages: whose window that is and what kind (never its title - it may be anybody's).</summary>
+    internal static string Describe(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return "no window";
+        var name = new System.Text.StringBuilder(200);
+        Native.GetClassName(hwnd, name, name.Capacity);
+        Native.GetWindowThreadProcessId(hwnd, out uint pid);
+        return $"{name} of {(pid == (uint)Environment.ProcessId ? "this process" : "another program")}";
+    }
+
+    /// <summary>One of the windows made to be never seen (not: a test copy, where that goes for all of them).</summary>
+    internal static bool IsRehearsal(Window w) => Unseen.Contains(w);
+
     /// <summary>This window (or the window it belongs to) must stay out of sight and out of the way.</summary>
     public static bool IsUnseen(Window? w) =>
         AppPaths.Ghost || (w != null && (Unseen.Contains(w) || (w.Owner != null && Unseen.Contains(w.Owner))));
 
     public static void Attach(Window w, bool? forceDark = null)
     {
+        if (AppPaths.Ghost) w.ShowActivated = false; // (whoever works at this PC keeps the keyboard)
         w.SourceInitialized += (_, _) =>
         {
             var hwnd = new WindowInteropHelper(w).Handle;
@@ -47,7 +61,9 @@ public static class WindowHelper
             if (IsUnseen(w))
             {
                 Native.SetCloak(hwnd, true);
-                if (!AppPaths.Ghost) Native.AddExStyle(hwnd, Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE);
+                // (nor may Windows hand it the keyboard when the window in front of it is closed)
+                Native.AddExStyle(hwnd, Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE);
+                NeverActivate(hwnd);
             }
             HwndSource.FromHwnd(hwnd)?.AddHook((IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled) =>
             {
@@ -149,6 +165,41 @@ public static class WindowHelper
         try { return VisualTreeHelper.GetDpi(v).DpiScaleX; } catch { return 1.0; }
     }
 
+    /// <summary>
+    /// For windows that must leave the keyboard where it is (a message, the preview of a capture, one that is only being
+    /// warmed up). Not activating them is not enough: a window that gets to a screen with another scaling is resized by WPF,
+    /// which activates it while it is at it - with two such screens every capture could take the keyboard away from the
+    /// program in front. (Once the window has a handle.)
+    /// </summary>
+    internal static void NeverActivate(IntPtr hwnd) => HwndSource.FromHwnd(hwnd)?.AddHook((IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled) =>
+    {
+        if (msg == Native.WM_WINDOWPOSCHANGING && lp != IntPtr.Zero)
+        {
+            int flags = 2 * IntPtr.Size + 4 * sizeof(int); // (WINDOWPOS: two handles, then x, y, width, height)
+            Marshal.WriteInt32(lp, flags, Marshal.ReadInt32(lp, flags) | (int)Native.SWP_NOACTIVATE);
+        }
+        return IntPtr.Zero;
+    });
+
+    /// <summary>How much the screen at this point (physical pixels) enlarges things.</summary>
+    internal static double ScaleAt(int x, int y)
+    {
+        var mon = Native.MonitorFromPoint(new Native.POINT { X = x, Y = y }, Native.MONITOR_DEFAULTTONEAREST);
+        return Native.GetDpiForMonitor(mon, 0, out uint dpi, out _) == 0 && dpi > 0 ? dpi / 96.0 : 1.0;
+    }
+
+    /// <summary>
+    /// Puts a small window as big as its content on a screen that enlarges by <paramref name="scale"/>. A window begins with
+    /// the main screen's scaling, so what it says about its size and place is not true there: <paramref name="place"/> gets
+    /// the size it will have in physical pixels and answers with the upper left corner.
+    /// </summary>
+    internal static void PlaceSmall(Window w, double scale, Func<int, int, (int X, int Y)> place)
+    {
+        int width = (int)Math.Ceiling(w.ActualWidth * scale), height = (int)Math.Ceiling(w.ActualHeight * scale);
+        var (x, y) = place(width, height);
+        MoveTo(new WindowInteropHelper(w).Handle, new Native.RECT(x, y, x + width, y + height));
+    }
+
     /// <summary>Monitor work area (in WPF units of the given DPI) under the mouse cursor.</summary>
     public static Rect WorkAreaAtCursor(out double scale)
     {
@@ -170,14 +221,32 @@ public static class WindowHelper
         double hpx = Math.Min(heightDip * scale, work.Height * 0.94);
         int x = (int)(work.X + (work.Width - wpx) / 2);
         int y = (int)(work.Y + (work.Height - hpx) / 2);
+        PlaceAt(w, new Native.RECT(x, y, x + (int)wpx, y + (int)hpx), scale);
+    }
+
+    /// <summary>
+    /// Puts a window that has not been shown yet at this place of the desktop (physical pixels) once it has a handle;
+    /// <paramref name="scale"/>: how much the screen there enlarges things.
+    /// </summary>
+    internal static void PlaceAt(Window w, Native.RECT r, double scale)
+    {
         w.WindowStartupLocation = WindowStartupLocation.Manual;
-        w.Width = wpx / scale;
-        w.Height = hpx / scale;
-        w.SourceInitialized += (_, _) =>
+        w.Width = r.Width / scale;
+        w.Height = r.Height / scale;
+        w.SourceInitialized += (_, _) => MoveTo(new WindowInteropHelper(w).Handle, r);
+    }
+
+    /// <summary>Moves a window to a place given in physical pixels.</summary>
+    internal static void MoveTo(IntPtr hwnd, Native.RECT r)
+    {
+        if (hwnd == IntPtr.Zero || r.Width <= 0 || r.Height <= 0) return;
+        // (a second time when needed: on its way to a screen with another scaling Windows resizes the window once more)
+        for (int i = 0; i < 2; i++)
         {
-            var hwnd = new WindowInteropHelper(w).Handle;
-            Native.SetWindowPos(hwnd, IntPtr.Zero, x, y, (int)wpx, (int)hpx, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-        };
+            Native.GetWindowRect(hwnd, out var now);
+            if (now.Equals(r)) return;
+            Native.SetWindowPos(hwnd, IntPtr.Zero, r.Left, r.Top, r.Width, r.Height, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        }
     }
 
     /// <summary>Another app (a game, a video) fills its whole monitor and has the focus.</summary>
@@ -358,21 +427,19 @@ public static class Hud
             {
                 var hwnd = new WindowInteropHelper(w).Handle;
                 Native.AddExStyle(hwnd, Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW | Native.WS_EX_TRANSPARENT);
+                WindowHelper.NeverActivate(hwnd);
                 if (AppPaths.Ghost) Native.SetCloak(hwnd, true); // a test copy that must not be seen
             };
             w.Loaded += (_, _) =>
             {
                 // centre over the given window, else on the monitor under the cursor
-                Rect area;
-                if (over != null && over.IsVisible)
-                    area = new Rect(over.Left, over.Top, over.ActualWidth, over.ActualHeight);
-                else
+                if (over == null || !over.IsVisible || !Native.GetWindowRect(new WindowInteropHelper(over).Handle, out var area))
                 {
-                    var work = WindowHelper.WorkAreaAtCursor(out double scale);
-                    area = new Rect(work.X / scale, work.Y / scale, work.Width / scale, work.Height / scale);
+                    var work = WindowHelper.WorkAreaAtCursor(out _);
+                    area = new Native.RECT((int)work.X, (int)work.Y, (int)work.Right, (int)work.Bottom);
                 }
-                w.Left = area.X + (area.Width - w.ActualWidth) / 2;
-                w.Top = area.Y + (area.Height - w.ActualHeight) / 2;
+                int mx = area.Left + area.Width / 2, my = area.Top + area.Height / 2;
+                WindowHelper.PlaceSmall(w, WindowHelper.ScaleAt(mx, my), (width, height) => (mx - width / 2, my - height / 2));
 
                 var fadeIn = new DoubleAnimation(0, 1, TimeSpan.FromMilliseconds(130));
                 w.BeginAnimation(UIElement.OpacityProperty, fadeIn);

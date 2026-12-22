@@ -39,7 +39,8 @@ Naciskasz **Ctrl + Shift + 4**: ekran zamarza i lekko przyciemnia się. **Przeci
 - **Ctrl + C + C** (C dwa razy, z wciśniętym Ctrl) *dokłada* zrzut do tych, które już są w schowku — do 10 — i jedno Ctrl+V
   wkleja wszystkie naraz do czatu, maila albo folderu. Zwykłe Ctrl+C jak zawsze zastępuje schowek, a **Ctrl+Shift+Backspace**
   (albo Twój skrót) go czyści.
-- **T** (albo przycisk z tekstem) kopiuje **tekst** z zaznaczenia zamiast obrazka — bez internetu, z polskimi znakami.
+- **T** (albo przycisk z tekstem) kopiuje **tekst** z zaznaczenia zamiast obrazka — bez internetu, w czymkolwiek jest napisany:
+  po polsku, angielsku, rosyjsku, arabsku, grecku, w hindi, po japońsku, koreańsku, chińsku… ([lista](#%EF%B8%8F-także-zdjęcia)).
   **Kod QR** w zaznaczeniu dostaje przycisk, który otwiera jego link (także potem na miniaturce).
 - Wiele monitorów i różne skalowania (DPI); prawdziwe, fizyczne piksele. Strzałkami przesuwasz zaznaczenie co piksel.
 
@@ -62,7 +63,8 @@ Wszystko to zasłania zamrożona nakładka; Twój prawdziwy monitor, jego rozdzi
 ### ✏️ Adnotacje i kadr, który rośnie
 ![Edytor](docs/images/editor.png)
 
-Strzałki, zakreślacz, pióro, tekst, numerowane kroki i **zamazywanie** prywatnych rzeczy.
+Strzałki, zakreślacz, pióro, tekst, numerowane kroki i **zamazywanie** prywatnych rzeczy — z kwadracików nie da się ich
+odgadnąć, nawet krótkiego numeru.
 **Tekst** to te same napisy co w edytorze wideo: TikTok Sans z obrysem, tłem albo bez, biały, czarny albo dowolny kolor
 z palety i emotki z iPhone'a; rozmiar zmieniasz za róg — linijki zostają takie, jak je napisałeś.
 Każdy element da się potem przesunąć, powiększyć i przemalować; cofanie bez limitu.
@@ -81,20 +83,28 @@ graficznej, kontrolki w stylu QuickTime znikające w trakcie oglądania, okno tr
 **kopiowanie albo zapisywanie klatki** z ekranu. Muzyka od razu pokazuje okładkę i **cały utwór jako waveform** — klikasz albo
 przeciągasz po nim, żeby przeskoczyć; okładka, tytuł i waveform rosną razem z oknem.
 
+**Okna otwierają się tam, gdzie zostawiłeś ostatnie.** Ustaw piosenkę w rogu ekranu i ją zamknij: następna piosenka, film albo
+zdjęcie otworzy się w tym samym rogu, tak samo daleko od krawędzi, niezależnie od rozmiaru okna — i na tym samym monitorze.
+
 ### 🖼️ Także zdjęcia
 JPG, PNG, HEIC, WebP… otwarte w LinearFrame trafiają do czystej przeglądarki: dopasowane do okna (nigdy rozciągnięte ponad 100 %),
 kółko powiększa tam, gdzie jest kursor, przeciąganiem się rozglądasz, dwuklik pokazuje rzeczywiste piksele. Zdjęcia z telefonu
-stoją jak trzeba, kopia wielkości ekranu pojawia się od razu, a każdy piksel jest dekodowany dopiero przy powiększeniu.
-**← →** przechodzą po folderze, **Edytuj** otwiera edytor adnotacji.
+stoją jak trzeba, kopia tak duża, jak ją widać, pojawia się od razu, a każdy piksel jest dekodowany dopiero przy powiększeniu.
+**← →** przechodzą po folderze bez czekania (następne zdjęcie jest gotowe, zanim o nie poprosisz), **Edytuj** otwiera edytor
+adnotacji.
 
 **Tekst na żywo**, jak w iPhonie: tekst na zdjęciu jest rozpoznawany w tle — nad nim kursor zmienia się w kreskę, przeciąganiem
 zaznaczasz słowa (dwuklik bierze całą linię), **Ctrl+C** je kopiuje, a przycisk z tekstem kopiuje wszystko. Kod QR na zdjęciu
 dostaje przycisk, który otwiera jego link. Wyraźne pismo odręczne też się czyta; bazgroły — niekoniecznie.
 
-Rozpoznawanie tekstu to dwa silniki naraz, w pełni offline: ekran czyta OCR wbudowany w Windows (szybki i zna polskie znaki),
-a **zdjęcia** — etykietę paczki, kartkę pod kątem, tekst na pstrokatym tle, numer wydrukowany pionowo przy kodzie kreskowym —
-**PaddleOCR PP-OCRv5**: znajduje każdą linię pod dowolnym kątem, prostuje ją i czyta razem z silnikiem Windows; dla każdej linii
-wygrywa lepszy odczyt, a polskie znaki, które gubi model ze zdjęć, wracają ze słownika ortograficznego Windows.
+Tekst rozpoznają modele **PaddleOCR PP-OCRv6**, w całości na Twoim komputerze: jeden znajduje każdą linię pod dowolnym kątem —
+na zrzucie, na etykiecie paczki, na kartce sfotografowanej z boku, numer wydrukowany pionowo przy kodzie kreskowym — szybki ją
+czyta, a dokładny sprawdza jeszcze raz każde słowo, którego pierwszy nie był pewien. Języka nie trzeba wybierać:
+
+- **alfabet łaciński** — polski, angielski, niemiecki, francuski, hiszpański, czeski, turecki i inne (wietnamski bez części
+  podwójnych akcentów)
+- **rosyjski, ukraiński, bułgarski, serbski**… · **grecki** · **arabski, perski** (urdu: krótkie fragmenty) · **hindi** ·
+  **tamilski** · **telugu** · **tajski** · **koreański** · **japoński** · **chiński**
 
 ### ✂️ Edytor wideo — cięcie, napisy, warstwy, zdjęcia, baner, dowolny format
 ![Edytor wideo](docs/images/video-editor.png)
@@ -208,7 +218,7 @@ Wiersz poleceń: `LinearFrame.exe film.mp4` · `--trim film.mp4` · `--cut film.
 
 Jedna aplikacja C# / .NET 10 WPF z ręcznie zrobionym motywem w stylu macOS (jasny i ciemny), rozmawiająca bezpośrednio z Win32,
 plus sprawdzone silniki obok pliku exe: **mpv** do odtwarzania, **FFmpeg** do edycji i **ONNX Runtime** z modelami
-PaddleOCR PP-OCRv5 do czytania tekstu na zdjęciach.
+PaddleOCR do czytania tekstu.
 
 ```mermaid
 flowchart LR
@@ -353,6 +363,8 @@ flowchart LR
 | Ctrl+Shift+4 → nakładka na ekranie | **~75–130 ms** (monitor pod kursorem), ~250 ms wszystkie trzy |
 | Pierwszy film po restarcie | okno z pierwszym obrazem po **~0,2 s** — jak każdy kolejny |
 | Plik otwarty z Eksploratora | ~0,1 s, zanim dostanie go działająca aplikacja |
+| Otwarta piosenka → jej cały waveform (MP3, 3,5 min) | **~0,3 s** |
+| Film otwarty w edytorze → pasek klatek (minuta 1080p60) | pełny po **~0,7 s**, każda klatka dokładna po ~5 s |
 | Odtwarzanie 1080p30 H.264, ukryte kontrolki | **~0,6 % całego CPU** (≈10 % jednego rdzenia, dekodowanie sprzętowe) |
 | Bezstratne wycięcie fragmentu z klipu 10 s | ~2–3 s, czyste dekodowanie |
 | Zrzut 520×300 → eksport 8K | ~2,4 s skalowanie + ~2 s PNG |
@@ -377,7 +389,7 @@ Potrzebujesz Windows 10/11 i [.NET 10 SDK](https://dotnet.microsoft.com/download
 ```powershell
 git clone https://github.com/striktooo/LinearFrame
 cd LinearFrame
-pwsh scripts/fetch-deps.ps1            # pobiera libmpv + ffmpeg do ./deps
+pwsh scripts/fetch-deps.ps1            # pobiera libmpv, ffmpeg, modele do czytania tekstu i aktualny .NET do ./deps
 dotnet run --project src/LinearFrame   # uruchomienie
 pwsh ./build.ps1                       # dist/LinearFrame-<wersja>-win-x64.zip
 ```

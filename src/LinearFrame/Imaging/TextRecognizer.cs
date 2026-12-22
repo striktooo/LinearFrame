@@ -22,14 +22,11 @@ public sealed record OcrText(IReadOnlyList<OcrLine> Lines)
 }
 
 /// <summary>
-/// Text recognition, two engines working together:
-/// * the one built into Windows (Windows.Media.Ocr - offline, in the languages of the user's Windows, so Polish letters come
-///   out right; called through WinRT directly, no 25 MB projection library) reads screen text quickly and very well;
-/// * PaddleOCR's PP-OCRv5 (<see cref="PaddleOcr"/>, engine folder) finds text where Windows' engine gets lost - photos,
-///   labels, slanted or curved pages, text on busy backgrounds - and reads what Windows can't.
-/// Screens go to Windows' engine; photos (or a screen where it finds nothing) are taken apart line by line by PP-OCR and
-/// each straightened line is read by both. Positions come back in the picture's own pixels, so the text can be selected
-/// right on it.
+/// Text recognition. PaddleOCR's models (<see cref="PaddleOcr"/>, engine folder) read screens and photos alike, in Latin,
+/// Cyrillic, Greek and Arabic letters, Chinese, Japanese, Korean, Thai, Hindi, Tamil and Telugu. The engine built into Windows
+/// (Windows.Media.Ocr, called through WinRT directly - no 25 MB projection library) stands in when the models are missing:
+/// it only knows the languages of the user's Windows and gets lost in photos. Positions come back in the picture's own
+/// pixels, so the text can be selected right on it.
 /// </summary>
 public static unsafe class TextRecognizer
 {
@@ -56,59 +53,24 @@ public static unsafe class TextRecognizer
     public static OcrText? Recognize(PixelBuffer px, CancellationToken ct = default)
     {
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        bool paddle = !WindowsOnly && PaddleOcr.Available;
-        string why = "";
-        bool photo = paddle && LooksLikePhoto(px, out why);
-        OcrText? windows = null;
-        if (!photo)
+        if (!WindowsOnly && PaddleOcr.Available)
         {
-            // a screen: Windows' engine reads it best and in a few dozen ms
-            windows = RecognizeWindows(px, ct);
-            if (!paddle || windows is { IsEmpty: false })
+            bool photo = LooksLikePhoto(px, out string why);
+            try
             {
-                Log.Info($"OCR (Windows) {px.Width}×{px.Height} ({why}): {sw.ElapsedMilliseconds} ms, {windows?.Lines.Count ?? 0} lines");
-                return windows;
+                var text = PaddleOcr.Recognize(px, !photo, ct);
+                if (text != null)
+                {
+                    Log.Info($"OCR ({(photo ? "photo" : "screen")}, {why}) {sw.ElapsedMilliseconds} ms, {text.Lines.Count} lines - {PaddleOcr.LastTimings}");
+                    return text;
+                }
             }
+            catch (OperationCanceledException) { throw; }
+            catch (Exception ex) { Log.Warn("PP-OCR failed, Windows OCR instead: " + ex.Message); }
         }
-        try
-        {
-            bool win = WindowsAvailable;
-            var text = PaddleOcr.Recognize(px, ct, win ? ReadSheet : null);
-            if (text != null)
-            {
-                Log.Info($"OCR (PP-OCRv5{(win ? " + Windows" : "")}, {(photo ? "photo" : "screen")}, {why}) {PaddleOcr.LastTimings}, {sw.ElapsedMilliseconds} ms in all, {text.Lines.Count} lines");
-                return text;
-            }
-        }
-        catch (OperationCanceledException) { throw; }
-        catch (Exception ex) { Log.Warn("PP-OCR failed, Windows OCR instead: " + ex.Message); }
-        return windows ?? RecognizeWindows(px, ct);
-    }
-
-    private static bool WindowsAvailable
-    {
-        get { lock (Gate) { EnsureEngine(); return _engine != IntPtr.Zero; } }
-    }
-
-    /// <summary>
-    /// For PP-OCR: Windows' engine on a sheet of straightened lines, as is (no enlarging, no deskew). Lines in the sheet's
-    /// pixels, or null. Sheets taller than the engine accepts are read in parts by the caller (<see cref="SheetLimit"/>).
-    /// </summary>
-    private static List<OcrLine>? ReadSheet(PixelBuffer sheet, CancellationToken ct)
-    {
-        lock (Gate)
-        {
-            EnsureEngine();
-            if (_engine == IntPtr.Zero) return null;
-            ct.ThrowIfCancellationRequested();
-            return Run(sheet, ct, out _);
-        }
-    }
-
-    /// <summary>The largest side Windows' engine reads (it says so itself; 4000 when it doesn't).</summary>
-    internal static int SheetLimit
-    {
-        get { lock (Gate) { EnsureEngine(); return (int)Math.Min(_maxDim > 0 ? _maxDim : 4000, 10000); } }
+        var windows = RecognizeWindows(px, ct);
+        Log.Info($"OCR (Windows) {px.Width}×{px.Height}: {sw.ElapsedMilliseconds} ms, {windows?.Lines.Count ?? 0} lines");
+        return windows;
     }
 
     /// <summary>

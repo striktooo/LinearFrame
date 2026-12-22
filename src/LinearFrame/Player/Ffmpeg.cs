@@ -16,27 +16,12 @@ internal static class Ffmpeg
         get
         {
             if (_path != null && File.Exists(_path)) return _path;
-            _path = AppPaths.FindEngineFile("ffmpeg.exe") ?? FindOnPath("ffmpeg.exe");
+            _path = AppPaths.FindEngineFile("ffmpeg.exe");
             return _path;
         }
     }
 
     public static bool Available => Exe != null;
-
-    private static string? FindOnPath(string exe)
-    {
-        var path = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var dir in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            try
-            {
-                var p = Path.Combine(dir.Trim('"'), exe);
-                if (File.Exists(p)) return p;
-            }
-            catch { /* bad PATH entry */ }
-        }
-        return null;
-    }
 
     private static string F(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
 
@@ -54,12 +39,15 @@ internal static class Ffmpeg
         return psi;
     }
 
-    private static async Task<byte[]?> RunForBytes(List<string> args, CancellationToken ct, int timeoutMs = 15000)
+    // What somebody waits for - a song's waveform and cover, a film strip's first pictures - runs like any other program.
+    // Only what fills in afterwards steps back behind them (on a PC with all its cores busy, a render or a game, that means
+    // seconds of standing still - which is what those first ones used to do).
+    private static async Task<byte[]?> RunForBytes(List<string> args, CancellationToken ct, int timeoutMs = 15000, bool later = false)
     {
         if (!Available) return null;
-        using var p = Process.Start(Start(args));
+        using var p = Launch(Start(args));
         if (p == null) return null;
-        try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* exited already */ }
+        if (later) try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* exited already */ }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(timeoutMs);
         p.StandardError.ReadToEndAsync(timeout.Token).Forget(); // (read so the pipe never fills up)
@@ -90,42 +78,112 @@ internal static class Ffmpeg
         catch { return null; }
     }
 
+    // ------------------------------------------------------------------ one in waiting
+
+    // Windows reads a program without a signature through before every single start: 0.4 to 0.6 s for the 100 MB of
+    // ffmpeg.exe - each song wanted two, a film strip up to 48. Unless the program is running already: then the next one
+    // is there in 15 ms. So one of them waits, for input that never comes, while FFmpeg is wanted now and then. It takes
+    // 0.2 MB of memory and no processor time, ends by itself when LinearFrame does (its input closes, also after a
+    // crash), and is let go when nothing has asked for FFmpeg for a while.
+    private static readonly object StandbyGate = new();
+    private static readonly TimeSpan StandbyFor = TimeSpan.FromMinutes(20);
+    private static Process? _standby;
+    private static Timer? _standbyWatch;
+    private static long _wantedAt;
+    private static bool _standbyFailed;
+
     /// <summary>
-    /// Starts ffmpeg.exe once and lets it say its version. Windows - and the antivirus, which reads a program through
-    /// the first time it is started after a restart or an update of its definitions - have then dealt with the 100 MB
-    /// file; the first waveform, cover or filmstrip of the session no longer waits for that. (Call off the UI thread.)
+    /// FFmpeg will be wanted soon: makes sure one is waiting. Takes as long as a start does when there is none, so not on
+    /// the UI thread. False: FFmpeg isn't there or can't be started.
     /// </summary>
-    public static bool Warm()
+    public static bool Standby()
     {
-        if (!Available) return false;
-        try
+        lock (StandbyGate)
         {
-            using var p = Process.Start(Start(new[] { "-hide_banner", "-version" }));
-            if (p == null) return false;
-            try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* exited already */ }
-            p.StandardError.ReadToEndAsync().Forget();
-            p.StandardOutput.ReadToEndAsync().Forget();
-            if (p.WaitForExit(8000)) return p.ExitCode == 0;
-            try { p.Kill(true); } catch { /* gone */ }
-            return false;
+            _wantedAt = Environment.TickCount64;
+            if (_standby is { HasExited: false }) return true;
+            if (!Available) return false;
+            if (_standbyFailed) return true; // it does not stay for some reason: every start takes its time then
+            _standby?.Dispose();
+            _standby = null;
+            try
+            {
+                var psi = new ProcessStartInfo(Exe!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true };
+                foreach (var a in new[] { "-hide_banner", "-loglevel", "quiet", "-f", "s16le", "-i", "pipe:0", "-f", "null", "-" }) psi.ArgumentList.Add(a);
+                _standby = Process.Start(psi);
+                if (_standby == null) return false;
+                _standbyWatch ??= new Timer(_ => WatchStandby());
+                _standbyWatch.Change(TimeSpan.FromSeconds(3), TimeSpan.FromMinutes(1));
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("FFmpeg can't be started: " + ex.Message);
+                return false;
+            }
         }
-        catch { return false; }
     }
 
-    // Starting ffmpeg.exe takes Windows a moment (tens to hundreds of ms for a 100 MB program) - and an "async" method
-    // runs on its caller's thread up to its first wait. Called from a window, that moment froze the window (a song's
-    // player started two of them before it could show itself). So each of these begins on a worker thread.
+    private static void WatchStandby()
+    {
+        lock (StandbyGate)
+        {
+            if (_standby == null) return;
+            if (_standby.HasExited)
+            {
+                _standbyFailed = Environment.TickCount64 - _wantedAt < 60_000; // it did not even wait a minute
+                EndStandby();
+            }
+            else if (Environment.TickCount64 - _wantedAt > StandbyFor.TotalMilliseconds) EndStandby();
+            else Native.SetProcessWorkingSetSizeEx(_standby.Handle, new IntPtr(-1), new IntPtr(-1), 0); // (its pages go back to Windows)
+        }
+    }
 
-    /// <summary>One video frame near <paramref name="t"/> (keyframe-fast), scaled to the given height.</summary>
+    /// <summary>Lets the waiting one go (also before an update, which may bring another ffmpeg.exe).</summary>
+    public static void EndStandby()
+    {
+        lock (StandbyGate)
+        {
+            _standbyWatch?.Change(Timeout.Infinite, Timeout.Infinite);
+            var p = _standby;
+            _standby = null;
+            if (p == null) return;
+            try
+            {
+                p.StandardInput.Close();
+                if (!p.WaitForExit(1000)) p.Kill();
+            }
+            catch { /* gone already */ }
+            p.Dispose();
+        }
+    }
+
+    internal static int StandbyId
+    {
+        get { lock (StandbyGate) return _standby is { HasExited: false } p ? p.Id : 0; }
+    }
+
+    /// <summary>Every FFmpeg is started here, never on the UI thread (the first one takes a moment, see above).</summary>
+    public static Process? Launch(ProcessStartInfo psi)
+    {
+        Standby();
+        return Process.Start(psi);
+    }
+
+    // An "async" method runs on its caller's thread up to its first wait. Called from a window, the start of ffmpeg.exe
+    // froze the window (a song's player started two of them before it could show itself). So each of these begins on a
+    // worker thread.
+
     /// <summary>
     /// One frame of a video as a picture. <paramref name="matrix"/> (bt709 / bt601 / bt2020): how the colours of a file
     /// that does not say are to be read - the player guesses by the picture's size, FFmpeg always takes the old
     /// standard; a frame shown next to the player's own picture has to be read the player's way.
+    /// <paramref name="later"/>: nobody waits for it.
     /// </summary>
-    public static Task<BitmapSource?> Frame(string file, double t, int height, CancellationToken ct, string? matrix = null) =>
-        Task.Run(() => FrameCore(file, t, height, ct, matrix), ct);
+    public static Task<BitmapSource?> Frame(string file, double t, int height, CancellationToken ct, string? matrix = null, bool later = false) =>
+        Task.Run(() => FrameCore(file, t, height, ct, matrix, later), ct);
 
-    private static async Task<BitmapSource?> FrameCore(string file, double t, int height, CancellationToken ct, string? matrix)
+    private static async Task<BitmapSource?> FrameCore(string file, double t, int height, CancellationToken ct, string? matrix, bool later)
     {
         var args = new List<string>
         {
@@ -135,7 +193,94 @@ internal static class Ffmpeg
             "-vf", $"scale=-2:{height}:flags=bilinear{(matrix != null ? ":in_color_matrix=" + matrix : "")}",
             "-f", "image2pipe", "-c:v", "bmp", "pipe:1",
         };
-        return Decode(await RunForBytes(args, ct, 10000));
+        return Decode(await RunForBytes(args, ct, 10000, later));
+    }
+
+    /// <summary>
+    /// A film strip's pictures, quickly: each is the keyframe before its time, so nothing but that one frame has to be
+    /// decoded (the exact one takes everything since that keyframe - seconds of film), and one ffmpeg brings several.
+    /// <paramref name="got"/> is called for each as it comes, on any thread. The result lists the ones that still want an
+    /// exact picture: those that look just like the one before (the same keyframe), and any that did not come.
+    /// </summary>
+    public static Task<List<int>> Strip(string file, double[] times, int height, int width, Action<int, BitmapSource> got, CancellationToken ct) =>
+        Task.Run(() => StripCore(file, times, height, width, got, ct), ct);
+
+    private static async Task<List<int>> StripCore(string file, double[] times, int height, int width, Action<int, BitmapSource> got, CancellationToken ct)
+    {
+        // each of them opens the film for itself, 4K costs about 100 MB apiece: fewer at a time then
+        int together = width > 2600 ? 3 : width > 1930 ? 5 : 8;
+        var prints = new ulong[times.Length];
+        // each group's pictures are spread over the whole film: the strip is full as soon as the first group is there (every
+        // place shows the nearest picture), and the next ones only make it finer
+        int groups = (times.Length + together - 1) / together;
+        using var gate = new SemaphoreSlim(2);
+        await Task.WhenAll(Enumerable.Range(0, groups).Select(async g =>
+        {
+            await gate.WaitAsync(ct);
+            try
+            {
+                var mine = Enumerable.Range(0, times.Length).Where(i => i % groups == g).ToArray();
+                int n = mine.Length;
+                var args = new List<string> { "-hide_banner", "-loglevel", "error", "-nostdin" };
+                var graph = new StringBuilder();
+                for (int i = 0; i < n; i++)
+                {
+                    args.AddRange(new[] { "-threads", "1", "-noaccurate_seek", "-ss", F(Math.Max(0, times[mine[i]])), "-i", file });
+                    graph.Append(CultureInfo.InvariantCulture, $"[{i}:v:0]trim=end_frame=1,scale=-2:{height}:flags=bilinear,setsar=1,setpts={i}[v{i}];");
+                }
+                for (int i = 0; i < n; i++) graph.Append(CultureInfo.InvariantCulture, $"[v{i}]");
+                graph.Append(CultureInfo.InvariantCulture, $"concat=n={n}:v=1:a=0[o]");
+                args.AddRange(new[] { "-filter_complex", graph.ToString(), "-map", "[o]", "-fps_mode", "passthrough", "-f", "image2pipe", "-c:v", "bmp", "pipe:1" });
+                // (nothing says which picture a missing one was: then none of this group counts)
+                var bytes = await RunForBytes(args, ct, 20000);
+                var pics = SplitBitmaps(bytes);
+                if (pics.Count != n) return;
+                for (int i = 0; i < n; i++)
+                {
+                    var bmp = Decode(pics[i]);
+                    if (bmp == null || ct.IsCancellationRequested) continue;
+                    prints[mine[i]] = BitConverter.ToUInt64(System.Security.Cryptography.SHA256.HashData(pics[i])) | 1;
+                    got(mine[i], bmp);
+                }
+            }
+            finally { gate.Release(); }
+        }));
+        return Enumerable.Range(0, times.Length).Where(i => prints[i] == 0 || i > 0 && prints[i] == prints[i - 1]).ToList();
+    }
+
+    /// <summary>
+    /// Exact pictures at even distances (<paramref name="step"/> seconds), all out of one pass over that stretch of the
+    /// film: decoding goes on from one to the next instead of beginning at a keyframe again for each. Frames that no other
+    /// needs are left out, so a picture may be a few hundredths of a second late. Those that don't come are not missed -
+    /// the keyframes' pictures are there already.
+    /// </summary>
+    public static Task Row(string file, double from, double step, int count, int height, Action<int, BitmapSource> got, CancellationToken ct) =>
+        Task.Run(async () =>
+        {
+            var args = new List<string>
+            {
+                "-hide_banner", "-loglevel", "error", "-nostdin", "-threads", "4", "-skip_frame", "noref",
+                "-ss", F(Math.Max(0, from)), "-t", F((count - 1) * step + 0.5), "-i", file, "-an", "-sn", "-dn",
+                "-vf", string.Create(CultureInfo.InvariantCulture, $"select='gte(t,selected_n*{step:0.######})',scale=-2:{height}:flags=bilinear"),
+                "-fps_mode", "passthrough", "-frames:v", count.ToString(CultureInfo.InvariantCulture), "-f", "image2pipe", "-c:v", "bmp", "pipe:1",
+            };
+            var pics = SplitBitmaps(await RunForBytes(args, ct, 60000, later: true));
+            for (int i = 0; i < Math.Min(count, pics.Count) && !ct.IsCancellationRequested; i++)
+                if (Decode(pics[i]) is { } bmp) got(i, bmp);
+        }, ct);
+
+    /// <summary>BMP files one after another (each says how long it is).</summary>
+    private static List<byte[]> SplitBitmaps(byte[]? all)
+    {
+        var list = new List<byte[]>();
+        for (int at = 0; all != null && at + 54 <= all.Length && all[at] == 'B' && all[at + 1] == 'M';)
+        {
+            int size = BitConverter.ToInt32(all, at + 2);
+            if (size < 54 || size > all.Length - at) break;
+            list.Add(all.AsSpan(at, size).ToArray());
+            at += size;
+        }
+        return list;
     }
 
     public static Task<BitmapSource?> CoverArt(string file, CancellationToken ct) =>
@@ -143,6 +288,9 @@ internal static class Ffmpeg
 
     private static async Task<BitmapSource?> CoverArtCore(string file, CancellationToken ct)
     {
+        var (cover, sure) = SongCover.Read(file, 600);
+        if (sure || ct.IsCancellationRequested) return cover;
+        if (!Available) return null;
         var args = new List<string>
         {
             "-hide_banner", "-loglevel", "error", "-nostdin", "-i", file,
@@ -167,9 +315,15 @@ internal static class Ffmpeg
         string key = WaveKey(file);
         lock (WaveCache)
         {
-            // the editor opened on the song that is playing: its sound has just been read
+            // the editor opened on the song that is playing, or a song played a while ago: its sound has been read already
             int hit = WaveCache.FindIndex(c => c.Key == key);
-            if (hit >= 0 && WaveCache[hit].Fine.Count >= bins) return Envelope(WaveCache[hit].Fine, bins);
+            if (hit >= 0 && WaveCache[hit].Fine.Count >= bins)
+            {
+                var known = WaveCache[hit];
+                WaveCache.RemoveAt(hit);
+                WaveCache.Insert(0, known);
+                return Envelope(known.Fine, bins);
+            }
         }
         const int Rate = 8000;
         // fine peaks while the sound comes (at least 100 a second, twice the bins), folded into the bins at the end
@@ -182,9 +336,8 @@ internal static class Ffmpeg
             "-vn", "-sn", "-dn", "-ac", "2", "-ar", Rate.ToString(CultureInfo.InvariantCulture),
             "-f", "s16le", "-c:a", "pcm_s16le", "pipe:1",
         };
-        using var p = Process.Start(Start(args));
+        using var p = Launch(Start(args));
         if (p == null) return null;
-        try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* exited already */ }
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(60 + Math.Max(0, duration) / 20));
         p.StandardError.ReadToEndAsync(timeout.Token).Forget(); // (read so the pipe never fills up)
@@ -216,12 +369,13 @@ internal static class Ffmpeg
         {
             WaveCache.RemoveAll(c => c.Key == key);
             WaveCache.Insert(0, (key, fine));
-            if (WaveCache.Count > 2) WaveCache.RemoveAt(WaveCache.Count - 1);
+            while (WaveCache.Count > 2 && WaveCache.Sum(c => (long)c.Fine.Count) > WaveCacheFloats) WaveCache.RemoveAt(WaveCache.Count - 1);
         }
         return Envelope(fine, bins);
     }
 
-    // the fine peaks of the last two files read (an hour of sound is 1.6 MB of them)
+    // the fine peaks of the last files read: some twenty songs, or the last two however long (an hour is 1.4 MB)
+    private const long WaveCacheFloats = 400_000;
     private static readonly List<(string Key, List<float> Fine)> WaveCache = new();
 
     private static string WaveKey(string file)
@@ -338,7 +492,7 @@ internal static class Ffmpeg
     {
         if (!Available) return (null, true);
         var args = new List<string> { "-hide_banner", "-nostdin", "-loglevel", "error", "-i", file, "-map", "0:v:0", "-c", "copy", "-f", "framecrc", "pipe:1" };
-        using var p = Process.Start(Start(args));
+        using var p = Launch(Start(args));
         if (p == null) return (null, true);
         try { p.PriorityClass = ProcessPriorityClass.BelowNormal; } catch { /* exited already */ }
         p.StandardError.ReadToEndAsync(ct).Forget(); // (read so the pipe never fills up)
@@ -536,7 +690,7 @@ internal static class Ffmpeg
 
     private static async Task<(bool, string)> RunTrim(List<string> args, double dur, IProgress<double>? progress, CancellationToken ct)
     {
-        using var p = Process.Start(Start(args));
+        using var p = await Task.Run(() => Launch(Start(args)), CancellationToken.None);
         if (p == null) return (false, "ffmpeg did not start");
         var err = new StringBuilder();
         var errTask = Task.Run(async () =>

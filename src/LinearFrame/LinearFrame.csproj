@@ -15,7 +15,7 @@
     <StartupObject>LinearFrame.Program</StartupObject>
     <ApplicationIcon Condition="Exists('Assets\LinearFrame.ico')">Assets\LinearFrame.ico</ApplicationIcon>
 
-    <Version>1.3.0</Version>
+    <Version>1.4.0</Version>
     <Product>LinearFrame</Product>
     <Description>Screenshots, media player and quick lossless trimming for Windows.</Description>
     <Copyright>LinearFrame contributors</Copyright>
@@ -68,6 +68,8 @@
     <!-- one second of a dark, silent 320x180 picture (made with FFmpeg's "color" source): what the player plays out of
          sight right after the app has started, so the first real film finds everything loaded (App.Rehearsal.cs) -->
     <EmbeddedResource Include="Assets\rehearsal.mp4" LogicalName="LinearFrame.rehearsal.mp4" />
+    <!-- which writing system a line is in, by what the quick text recogniser takes its letters for (PaddleOcr.Script.cs) -->
+    <EmbeddedResource Include="Imaging\ScriptHints.txt" LogicalName="LinearFrame.ScriptHints.txt" />
   </ItemGroup>
 
   <!-- Playback engine (libmpv) and ffmpeg live in an "engine" folder next to the exe -->
@@ -77,7 +79,7 @@
   <ItemGroup Condition="Exists('$(MSBuildThisFileDirectory)..\..\deps\ffmpeg\ffmpeg.exe')">
     <None Include="$(MSBuildThisFileDirectory)..\..\deps\ffmpeg\ffmpeg.exe" Link="engine\ffmpeg.exe" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>
-  <!-- Text recognition: ONNX Runtime (+ the Visual C++ runtime it needs) and the PP-OCRv5 models -->
+  <!-- Text recognition: ONNX Runtime (+ the Visual C++ runtime it needs) and PaddleOCR's models -->
   <ItemGroup>
     <None Include="$(MSBuildThisFileDirectory)..\..\deps\ocr\*.*" Link="engine\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Visible="false" />
   </ItemGroup>

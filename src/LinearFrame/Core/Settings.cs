@@ -139,6 +139,8 @@ public sealed class AppSettings
     public List<string> RecentColors { get; set; } = new();
     /// <summary>The banner file the editor's "Banner" button adds.</summary>
     public string? BannerPath { get; set; }
+    /// <summary>Where the window of the last film, song or picture was put, and how big you made such windows.</summary>
+    public FileWindowSettings Files { get; set; } = new();
 
     [JsonIgnore] public string ScreenshotFolder => string.IsNullOrWhiteSpace(SaveFolder) ? AppPaths.DefaultScreenshotDir : SaveFolder!;
 
@@ -149,13 +151,15 @@ public sealed class AppSettings
     /// </summary>
     internal static JsonSerializerOptions Json => SettingsJson.Default.Options;
 
-    public static AppSettings Load()
+    public static AppSettings Load() => Load(AppPaths.SettingsFile);
+
+    internal static AppSettings Load(string path)
     {
         try
         {
-            if (File.Exists(AppPaths.SettingsFile))
+            if (File.Exists(path))
             {
-                var s = JsonSerializer.Deserialize(File.ReadAllText(AppPaths.SettingsFile), SettingsJson.Default.AppSettings);
+                var s = JsonSerializer.Deserialize(File.ReadAllText(path), SettingsJson.Default.AppSettings);
                 if (s != null)
                 {
                     s.RegionHotkey ??= new(ModifierKeys.Control | ModifierKeys.Shift, Key.D4);
@@ -164,30 +168,96 @@ public sealed class AppSettings
                     s.RecentMedia ??= new();
                     s.RecentEmoji ??= new();
                     s.RecentColors ??= new();
+                    s.Files ??= new();
                     return s;
                 }
             }
         }
-        catch (Exception ex) { Log.Error("Settings load failed", ex); }
+        catch (Exception ex)
+        {
+            Log.Error("Settings load failed", ex);
+            // the next change writes the file anew: what could not be read is kept beside it
+            if (ex is JsonException) try { File.Copy(path, path + ".bad", true); } catch { /* gone, then */ }
+        }
         return new AppSettings();
     }
 
+    private static readonly SafeFile Store = new(AppPaths.SettingsFile);
+
+    /// <summary>Keeps the settings (the file itself is written in the background, see <see cref="SafeFile"/>).</summary>
     public void Save()
     {
-        try
-        {
-            var tmp = AppPaths.SettingsFile + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(this, SettingsJson.Default.AppSettings));
-            File.Move(tmp, AppPaths.SettingsFile, true);
-        }
+        try { Store.Write(JsonSerializer.Serialize(this, SettingsJson.Default.AppSettings)); }
         catch (Exception ex) { Log.Error("Settings save failed", ex); }
     }
+
+    /// <summary>Waits until everything saved so far is in the file - before LinearFrame leaves or starts the next version.</summary>
+    public static void Flush() => Store.Flush();
 
     public void AddRecentMedia(string path)
     {
         RecentMedia.RemoveAll(p => string.Equals(p, path, StringComparison.OrdinalIgnoreCase));
         RecentMedia.Insert(0, path);
         if (RecentMedia.Count > 12) RecentMedia.RemoveRange(12, RecentMedia.Count - 12);
+    }
+}
+
+/// <summary>
+/// A small text file that is replaced as a whole. The new text is written beside the old one and only takes its place
+/// when it is complete and on the disk, so a power cut never leaves half a file. That wait for the disk (a few ms, on a
+/// busy one a lot more) happens on another thread: opening a film saves the settings too, and must not wait for it.
+/// </summary>
+internal sealed class SafeFile(string path)
+{
+    private readonly Lock _gate = new();
+    private string? _waiting, _newest; // still to be written; what was asked for last
+    private Task? _writer;
+
+    /// <summary>Takes a new text (nothing happens when the file holds it already). Several in a row end in one write.</summary>
+    public void Write(string text)
+    {
+        lock (_gate)
+        {
+            if (text == _newest) return;
+            _newest = _waiting = text;
+            _writer ??= Task.Run(WriteWaiting);
+        }
+    }
+
+    /// <summary>Waits until the newest text is in the file.</summary>
+    public void Flush()
+    {
+        Task? writer;
+        lock (_gate) writer = _writer;
+        writer?.Wait(5000);
+    }
+
+    private void WriteWaiting()
+    {
+        while (true)
+        {
+            string text;
+            lock (_gate)
+            {
+                if (_waiting == null) { _writer = null; return; }
+                (text, _waiting) = (_waiting, null);
+            }
+            try
+            {
+                string beside = path + ".tmp";
+                using (var file = File.Create(beside))
+                {
+                    file.Write(System.Text.Encoding.UTF8.GetBytes(text));
+                    file.Flush(flushToDisk: true);
+                }
+                File.Move(beside, path, true);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"{Path.GetFileName(path)} was not written", ex);
+                lock (_gate) if (_newest == text) _newest = null; // (so the same text can be tried again)
+            }
+        }
     }
 }
 

@@ -93,6 +93,7 @@ internal sealed class TrayIcon : IDisposable
     /// </summary>
     public void Show()
     {
+        if (AppPaths.Ghost) return; // a test copy that must not be seen: no second icon next to the clock
         if (Interlocked.Exchange(ref _showing, 1) == 1) return;
         var t = new Thread(() =>
         {
@@ -129,9 +130,16 @@ internal sealed class TrayIcon : IDisposable
                 Native.Shell_NotifyIcon(Native.NIM_SETVERSION, ref d);
             }
             _added = ok;
+            if (ok && _unsaid is { } said)
+            {
+                _unsaid = null;
+                Say(said.Title, said.Text);
+            }
             return ok;
         }
     }
+
+    private (string Title, string Text)? _unsaid; // a message from before the taskbar took the icon
 
     public bool IsVisible => _added;
 
@@ -157,9 +165,18 @@ internal sealed class TrayIcon : IDisposable
         if (old != IntPtr.Zero && old != icon) Native.DestroyIcon(old);
     }
 
+    /// <summary>A message next to the clock - as soon as the icon is there (right after Windows starts that can take a while).</summary>
     public void ShowInfo(string title, string text)
     {
-        if (!_added) return;
+        lock (_sync)
+        {
+            if (_added) Say(title, text);
+            else _unsaid = (title, text);
+        }
+    }
+
+    private void Say(string title, string text)
+    {
         var d = Data();
         d.uFlags = Native.NIF_INFO;
         d.szInfoTitle = title.Length > 63 ? title[..63] : title;
@@ -817,13 +834,18 @@ internal static class ShellUtil
 {
     public static void Reveal(string path)
     {
-        try { Process.Start("explorer.exe", $"/select,\"{path}\""); }
+        // (by its full name: "explorer.exe" alone would be looked for beside LinearFrame and in the current folder first)
+        try
+        {
+            string explorer = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe");
+            using var p = Process.Start(new ProcessStartInfo(explorer, $"/select,\"{path}\"") { UseShellExecute = false });
+        }
         catch (Exception ex) { Log.Error("Reveal failed", ex); }
     }
 
     public static void Open(string pathOrUrl)
     {
-        try { Process.Start(new ProcessStartInfo(pathOrUrl) { UseShellExecute = true }); }
+        try { using var p = Process.Start(new ProcessStartInfo(pathOrUrl) { UseShellExecute = true }); }
         catch (Exception ex) { Log.Error("Open failed", ex); }
     }
 
@@ -987,6 +1009,7 @@ internal static class Ipc
     /// <summary>The title the running copy's hidden message window is found by.</summary>
     public static readonly string WindowTitle = "LinearFrame.MessageWindow" + AppPaths.Instance;
 
+    /// <summary>True once the running copy has taken the command line (or has it waiting: it is busy).</summary>
     public static bool TrySendToRunningInstance(IReadOnlyList<string> args)
     {
         var hwnd = Native.FindWindow(null, WindowTitle);
@@ -1010,8 +1033,9 @@ internal static class Ipc
                 cbData = bytes.Length,
                 lpData = handle.AddrOfPinnedObject(),
             };
-            Native.SendMessage(hwnd, Native.WM_COPYDATA, IntPtr.Zero, ref cds);
-            return true;
+            if (Native.SendMessageTimeout(hwnd, Native.WM_COPYDATA, IntPtr.Zero, ref cds, 0, 15000, out var answer) == IntPtr.Zero)
+                return Marshal.GetLastWin32Error() == Native.ERROR_TIMEOUT; // it hangs - sent again, the file would open twice once it is back
+            return answer != IntPtr.Zero; // 0: the window is there, but nobody listens yet
         }
         finally { handle.Free(); }
     }
@@ -1096,6 +1120,21 @@ internal static class Memory
         return pid == (uint)Environment.ProcessId;
     }
 
+    /// <summary>
+    /// What native libraries (the player, text recognition) have freed stays with the process as free room in its heaps:
+    /// Windows takes it back when asked. (Any thread, a few ms.)
+    /// </summary>
+    public static void GiveBackHeaps()
+    {
+        try
+        {
+            var how = new Native.HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version = 1 };
+            Native.HeapSetInformation(IntPtr.Zero, Native.HeapOptimizeResources, ref how, (nuint)Marshal.SizeOf(how));
+            Native.HeapCompact(Native.GetProcessHeap(), 0);
+        }
+        catch { /* only a nicety */ }
+    }
+
     public static void TrimNow(bool releasePages = true)
     {
         try
@@ -1105,6 +1144,7 @@ internal static class Memory
             GC.Collect(GC.MaxGeneration, releasePages ? GCCollectionMode.Aggressive : GCCollectionMode.Forced, true, true);
             GC.WaitForPendingFinalizers(); // WPF bitmaps free their (unmanaged) pixels in finalizers...
             GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, true, false); // ...and what those kept alive goes now
+            GiveBackHeaps();
             bool ok = releasePages && Native.SetProcessWorkingSetSizeEx(Native.GetCurrentProcess(), new IntPtr(-1), new IntPtr(-1), 0);
             using var me = System.Diagnostics.Process.GetCurrentProcess();
             // what holds memory besides the GC heap: if the private bytes ever stay high, these tell where to look

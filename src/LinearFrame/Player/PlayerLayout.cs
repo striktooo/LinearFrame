@@ -10,12 +10,15 @@ internal static class PlayerLayout
     /// A new video's window: the picture fitted into about two thirds of the screen's work area - smaller videos are
     /// enlarged (at most twice their pixels at 100 % scaling), bigger ones shrunk - and never smaller than the window
     /// may get (the controls need their room: a narrow phone video is then given more height instead).
+    /// <paramref name="side"/>: you made a film's window another size before - this one's picture is just as big as that
+    /// one's was (as much area, given as the side of a square), whatever its shape. 0 = the size above.
     /// </summary>
-    public static (int Width, int Height) WindowFor(int videoW, int videoH, int workW, int workH, double scale, int minW, int minH)
+    public static (int Width, int Height) WindowFor(int videoW, int videoH, int workW, int workH, double scale, int minW, int minH, double side = 0)
     {
         if (videoW <= 0 || videoH <= 0) return (Math.Max(minW, 960), Math.Max(minH, 540));
         double boxW = workW * 0.66, boxH = workH * 0.78;
-        double k = Math.Min(2 * Math.Max(1, scale), Math.Min(boxW / videoW, boxH / videoH));
+        double k = side > 0 ? side / Math.Sqrt((double)videoW * videoH)
+                            : Math.Min(2 * Math.Max(1, scale), Math.Min(boxW / videoW, boxH / videoH));
         double w = videoW * k, h = videoH * k;
         if (w < minW) { w = minW; h = w * videoH / videoW; }
         if (h < minH) { h = minH; w = h * videoW / videoH; }

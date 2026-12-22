@@ -169,7 +169,11 @@ public sealed class CaptureToast : Window
         textBtn.Click += async (_, _) =>
         {
             // the text in the screenshot to the clipboard (instead of the picture)
-            var text = await Task.Run(() => TextRecognizer.Recognize(PixelBuffer.FromBitmap(_image)));
+            OcrText? text = null;
+            textBtn.IsEnabled = false; // (once is enough)
+            try { text = await Task.Run(() => TextRecognizer.Recognize(PixelBuffer.FromBitmap(_image))); }
+            catch (Exception ex) { Log.Warn("Text of the screenshot: " + ex.Message); }
+            finally { textBtn.IsEnabled = true; }
             if (text == null || text.IsEmpty) { Hud.Show(L.T(text == null ? "Capture.NoOcr" : "Capture.NoText"), "info"); return; }
             if (ImageIO.CopyText(text.Text)) Hud.Show(L.T("Live.Copied"), "copy");
             Dismiss();
@@ -260,6 +264,7 @@ public sealed class CaptureToast : Window
         {
             _hwnd = new WindowInteropHelper(this).Handle;
             Native.AddExStyle(_hwnd, Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW);
+            WindowHelper.NeverActivate(_hwnd);
             if (AppPaths.Ghost) Native.SetCloak(_hwnd, true); // a test copy that must not be seen
         };
         Loaded += (_, _) => PlaceAndAnimate();
@@ -278,13 +283,11 @@ public sealed class CaptureToast : Window
 
     private void PlaceAndAnimate()
     {
-        // bottom-right corner of the monitor the capture came from (physical pixels)
-        double k = WindowHelper.DpiScale(this);
-        int wpx = (int)Math.Ceiling(ActualWidth * k), hpx = (int)Math.Ceiling(ActualHeight * k);
+        // bottom-right corner of the monitor the capture came from
         var wa = _monitor.WorkArea;
-        int x = wa.X + wa.Width - wpx - (int)(4 * k);
-        int y = wa.Y + wa.Height - hpx - (int)(4 * k);
-        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, x, y, wpx, hpx, Native.SWP_NOACTIVATE);
+        int gap = (int)(4 * _monitor.Scale);
+        WindowHelper.PlaceSmall(this, _monitor.Scale, (w, h) => (wa.X + wa.Width - w - gap, wa.Y + wa.Height - h - gap));
+        Native.SetWindowPos(_hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOACTIVATE | Native.SWP_NOMOVE | Native.SWP_NOSIZE);
 
         var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
         _slide.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(70, 0, TimeSpan.FromMilliseconds(320)) { EasingFunction = ease });
@@ -296,10 +299,8 @@ public sealed class CaptureToast : Window
     {
         try
         {
-            var doc = _path != null && File.Exists(_path) ? MarkupDocument.FromFile(_path) : new MarkupDocument(_image);
-            var ed = new EditorWindow(doc);
-            ed.Show();
-            ed.Activate();
+            if (_path != null && File.Exists(_path)) App.Instance?.OpenImageInEditor(_path);
+            else WindowHelper.BringToFront(new EditorWindow(new MarkupDocument(_image)));
         }
         catch (Exception ex) { Log.Error("Open editor from toast failed", ex); }
         Dismiss(fast: true);

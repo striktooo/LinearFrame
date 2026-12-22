@@ -20,7 +20,7 @@ internal static unsafe class Onnx
         GetTensorMutableData = 51, GetDimensionsCount = 61, GetDimensions = 62, GetTensorTypeAndShape = 65,
         CreateCpuMemoryInfo = 69, AllocatorFree = 76, GetAllocatorWithDefaultOptions = 78, ReleaseStatus = 93,
         ReleaseSession = 95, ReleaseValue = 96, ReleaseTensorTypeAndShapeInfo = 99, ReleaseSessionOptions = 100,
-        CreateRunOptions = 39, ReleaseRunOptions = 97, AddRunConfigEntry = 165;
+        CreateRunOptions = 39, ReleaseRunOptions = 97, AddSessionConfigEntry = 130, AddRunConfigEntry = 165;
 
     private const int LoggingLevelError = 3, OptimizeAll = 99, TensorFloat = 1, ArenaAllocator = 1, MemTypeDefault = 0;
 
@@ -74,13 +74,19 @@ internal static unsafe class Onnx
         throw new InvalidOperationException("ONNX Runtime: " + msg);
     }
 
-    /// <summary>A loaded model: one float tensor in, its first output back.</summary>
+    /// <summary>Looks at what a model gave back while it is still in ONNX Runtime's own memory - nothing is copied.</summary>
+    public delegate void OutputReader(ReadOnlySpan<float> data, ReadOnlySpan<long> shape);
+
+    /// <summary>
+    /// A loaded model: one float tensor in, its first output back. With one thread several <see cref="Run"/>s may go on at
+    /// the same time (each on its caller's thread); with more, one run at a time is spread over them.
+    /// </summary>
     public sealed class Session : IDisposable
     {
-        private IntPtr _s, _run;
+        private IntPtr _s, _run, _runAndTidy;
         private readonly byte[] _in, _out;
 
-        public Session(string modelPath, int threads = 0)
+        public Session(string modelPath, int threads)
         {
             if (!Ensure()) throw new InvalidOperationException("ONNX Runtime unavailable");
             IntPtr opts, s;
@@ -91,8 +97,12 @@ internal static unsafe class Onnx
                 Check(((delegate* unmanaged<IntPtr, int, IntPtr>)_api[SetInterOpNumThreads])(opts, 1));
                 Check(((delegate* unmanaged<IntPtr, int, IntPtr>)_api[SetSessionGraphOptimizationLevel])(opts, OptimizeAll));
                 // every picture has another size: planning memory for one shape doesn't pay (the memory arena stays -
-                // it is 15-35 % faster - and gives its memory back after every run, see below)
+                // it is 15-35 % faster - and gives its memory back when a reading is over, see below)
                 Check(((delegate* unmanaged<IntPtr, IntPtr>)_api[DisableMemPattern])(opts));
+                // helper threads sleep when there is nothing to do instead of keeping a core busy waiting
+                fixed (byte* key = "session.intra_op.allow_spinning\0"u8)
+                fixed (byte* value = "0\0"u8)
+                    Check(((delegate* unmanaged<IntPtr, byte*, byte*, IntPtr>)_api[AddSessionConfigEntry])(opts, key, value));
                 fixed (char* p = modelPath)
                     Check(((delegate* unmanaged<IntPtr, char*, IntPtr, IntPtr*, IntPtr>)_api[CreateSession])(_env, p, opts, &s));
             }
@@ -100,11 +110,13 @@ internal static unsafe class Onnx
             _s = s;
             _in = Name(SessionGetInputName);
             _out = Name(SessionGetOutputName);
-            // the arena shrinks back at the end of every run: a photo needs a few hundred MB while it is read, and the
-            // app lives in the tray - that memory goes back to Windows right away, not when the session is released
             IntPtr run;
             Check(((delegate* unmanaged<IntPtr*, IntPtr>)_api[CreateRunOptions])(&run));
             _run = run;
+            // A photo needs a few hundred MB while it is read, and the app lives in the tray: with these options the memory
+            // goes back to Windows right after the run, not when the session is released.
+            Check(((delegate* unmanaged<IntPtr*, IntPtr>)_api[CreateRunOptions])(&run));
+            _runAndTidy = run;
             fixed (byte* key = "memory.enable_memory_arena_shrinkage\0"u8)
             fixed (byte* value = "cpu:0\0"u8)
                 Check(((delegate* unmanaged<IntPtr, byte*, byte*, IntPtr>)_api[AddRunConfigEntry])(run, key, value));
@@ -123,10 +135,17 @@ internal static unsafe class Onnx
             finally { Check(((delegate* unmanaged<IntPtr, IntPtr, IntPtr>)_api[AllocatorFree])(alloc, name)); }
         }
 
-        /// <summary>Runs the model on <paramref name="input"/> (shape <paramref name="shape"/>); the first output, copied out.</summary>
-        public (float[] Data, long[] Shape) Run(float[] input, long[] shape)
+        /// <summary>
+        /// Runs the model on the first numbers of <paramref name="input"/> (as many as <paramref name="shape"/> says) and
+        /// shows its first output to <paramref name="read"/>. <paramref name="tidy"/>: the last run for now - the memory
+        /// kept for the next one goes back to Windows.
+        /// </summary>
+        public void Run(float[] input, long[] shape, OutputReader read, bool tidy)
         {
             if (_s == IntPtr.Zero) throw new ObjectDisposedException(nameof(Session));
+            long size = 1;
+            foreach (var x in shape) size = checked(size * x);
+            if (size > input.Length) throw new ArgumentException("The input is smaller than its shape");
             IntPtr inVal = IntPtr.Zero, outVal = IntPtr.Zero;
             fixed (float* d = input)
             fixed (long* sh = shape)
@@ -134,12 +153,12 @@ internal static unsafe class Onnx
             fixed (byte* outName = _out)
             {
                 Check(((delegate* unmanaged<IntPtr, void*, nuint, long*, nuint, int, IntPtr*, IntPtr>)_api[CreateTensorWithDataAsOrtValue])(
-                    _cpu, d, (nuint)((long)input.Length * sizeof(float)), sh, (nuint)shape.Length, TensorFloat, &inVal));
+                    _cpu, d, (nuint)(size * sizeof(float)), sh, (nuint)shape.Length, TensorFloat, &inVal));
                 try
                 {
                     byte* inN = inName, outN = outName;
                     Check(((delegate* unmanaged<IntPtr, IntPtr, byte**, IntPtr*, nuint, byte**, nuint, IntPtr*, IntPtr>)_api[RunSlot])(
-                        _s, _run, &inN, &inVal, 1, &outN, 1, &outVal));
+                        _s, tidy ? _runAndTidy : _run, &inN, &inVal, 1, &outN, 1, &outVal));
 
                     IntPtr info;
                     nuint count;
@@ -158,9 +177,7 @@ internal static unsafe class Onnx
                     foreach (var x in dims) n *= Math.Max(0, x);
                     float* od;
                     Check(((delegate* unmanaged<IntPtr, float**, IntPtr>)_api[GetTensorMutableData])(outVal, &od));
-                    var result = new float[n];
-                    new ReadOnlySpan<float>(od, (int)n).CopyTo(result);
-                    return (result, dims);
+                    read(new ReadOnlySpan<float>(od, checked((int)n)), dims);
                 }
                 finally
                 {
@@ -172,11 +189,9 @@ internal static unsafe class Onnx
 
         public void Dispose()
         {
-            if (_run != IntPtr.Zero)
-            {
-                ((delegate* unmanaged<IntPtr, void>)_api[ReleaseRunOptions])(_run);
-                _run = IntPtr.Zero;
-            }
+            foreach (var run in new[] { _run, _runAndTidy })
+                if (run != IntPtr.Zero) ((delegate* unmanaged<IntPtr, void>)_api[ReleaseRunOptions])(run);
+            _run = _runAndTidy = IntPtr.Zero;
             if (_s == IntPtr.Zero) return;
             ((delegate* unmanaged<IntPtr, void>)_api[ReleaseSession])(_s);
             _s = IntPtr.Zero;

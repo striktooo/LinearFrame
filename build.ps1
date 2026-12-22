@@ -3,7 +3,7 @@
   Builds the ready-to-share LinearFrame package: dist/LinearFrame-<version>-win-x64.zip
 
 .DESCRIPTION
-  1. makes sure ./deps has libmpv, ffmpeg and the text recognition engine (scripts/fetch-deps.ps1)
+  1. makes sure ./deps has libmpv, ffmpeg, the text recognition engine and the current .NET (scripts/fetch-deps.ps1)
   2. publishes LinearFrame.exe + LinearFrame.dll and puts the .NET they run on into the "runtime" folder next to them
      (no .NET install needed on the target PC)
   3. assembles dist/LinearFrame with the app, the runtime folder, the engine folder and short instructions, and zips it
@@ -11,16 +11,12 @@
 
 .EXAMPLE
   pwsh ./build.ps1
-  pwsh ./build.ps1 -UseLocalFfmpeg
 #>
-param(
-    [switch]$UseLocalFfmpeg
-)
 $ErrorActionPreference = 'Stop'
 $root = $PSScriptRoot
 $proj = Join-Path $root 'src/LinearFrame/LinearFrame.csproj'
 
-& (Join-Path $root 'scripts/fetch-deps.ps1') -UseLocalFfmpeg:$UseLocalFfmpeg
+& (Join-Path $root 'scripts/fetch-deps.ps1')
 
 [xml]$csproj = Get-Content $proj
 $version = ($csproj.Project.PropertyGroup | Where-Object { $_.Version } | Select-Object -First 1).Version
@@ -45,9 +41,10 @@ foreach ($f in 'LinearFrame.exe', 'LinearFrame.dll', 'LinearFrame.deps.json', 'L
 if ((Get-Item (Join-Path $app 'LinearFrame.exe')).Length -gt 5MB) { throw 'LinearFrame.exe is not the small launcher - is PublishSingleFile switched on again? (see the csproj for why it must not be)' }
 
 # --- .NET: LinearFrame.exe runs on the copy in the "runtime" folder next to it and looks nowhere else
-# (AppHostRelativeDotNet in the csproj). It is the newest patch of the .NET release the app was built for, taken from
-# the SDK that has just built it.
-$dotnetRoot = if ($env:DOTNET_ROOT -and (Test-Path (Join-Path $env:DOTNET_ROOT 'shared'))) { $env:DOTNET_ROOT } else { Split-Path (Get-Command dotnet).Source }
+# (AppHostRelativeDotNet in the csproj). It is the newest patch of the .NET release the app was built for, straight from
+# Microsoft (scripts/fetch-deps.ps1) - not the one of the SDK that built the app: that is as old as its installation, and
+# the patches close security holes.
+$dotnetRoot = Join-Path $root 'deps/dotnet'
 $config = Get-Content (Join-Path $pub 'LinearFrame.runtimeconfig.json') -Raw | ConvertFrom-Json
 $frameworks = @($config.runtimeOptions.frameworks)
 if ($frameworks.Count -eq 0 -and $config.runtimeOptions.framework) { $frameworks = @($config.runtimeOptions.framework) }
@@ -80,9 +77,12 @@ foreach ($f in 'LICENSE.txt', 'ThirdPartyNotices.txt') {
 
 # --- the engines
 Copy-Item (Join-Path $pub 'engine/*') (Join-Path $app 'engine')
-foreach ($f in 'libmpv-2.dll', 'ffmpeg.exe', 'onnxruntime.dll', 'ch_PP-OCRv5_det_mobile.onnx', 'latin_PP-OCRv5_rec_mobile.onnx', 'ppocrv5_latin_dict.txt', 'msvcp140.dll') {
+$textModels = '*.onnx', '*_rec.txt' # the detector, ten recognisers and the letters each of those knows
+foreach ($f in 'libmpv-2.dll', 'ffmpeg.exe', 'onnxruntime.dll', 'PP-OCRv6_tiny_det.onnx', 'PP-OCRv6_tiny_rec.onnx', 'PP-OCRv6_small_rec.onnx', 'msvcp140.dll') {
     if (-not (Test-Path (Join-Path $app "engine/$f"))) { throw "engine/$f missing - run scripts/fetch-deps.ps1" }
 }
+$modelFiles = @(Get-ChildItem (Join-Path $app 'engine/*') -Include $textModels -File)
+if ($modelFiles.Count -ne 21) { throw "$($modelFiles.Count) text recognition files in the engine folder instead of 21 - run scripts/fetch-deps.ps1" }
 Copy-Item (Join-Path $root 'LICENSE') (Join-Path $app 'LICENSE.txt')
 Copy-Item (Join-Path $root 'THIRD-PARTY-NOTICES.md') (Join-Path $app 'THIRD-PARTY-NOTICES.txt')
 Copy-Item (Join-Path $root 'src/LinearFrame/Assets/Fonts/OFL.txt') (Join-Path $app 'OFL-TikTokSans.txt')
@@ -107,7 +107,11 @@ Write-Host ("Done: {0} ({1:N1} MB)  SHA256 {2}" -f $zip, ((Get-Item $zip).Length
 # Installed copies update themselves from the smallest package that fits them. Each package's .sha256 starts with the
 # package's own checksum and then lists the files this version expects to find already installed - a copy that has
 # exactly those takes the package, any other one takes the next bigger one.
-$engineLines = foreach ($f in Get-ChildItem (Join-Path $app 'engine') -File | Sort-Object Name) { "$(Get-Sha $f.FullName)  engine/$($f.Name)" }
+#
+# Engine files that are new in this version travel inside the smaller packages: without that every installed copy would have
+# to fetch the full one (200 MB) for them. The version after this one leaves them out again and expects them.
+$newEngineFiles = if ($version -match '^1\.4\.0($|-)') { @($modelFiles.Name) + 'ffmpeg.exe' } else { @() }
+$engineLines = foreach ($f in Get-ChildItem (Join-Path $app 'engine') -File | Where-Object { $_.Name -notin $newEngineFiles } | Sort-Object Name) { "$(Get-Sha $f.FullName)  engine/$($f.Name)" }
 $runtimeLines = foreach ($f in Get-ChildItem $runtime -File -Recurse | Sort-Object FullName) {
     "$(Get-Sha $f.FullName)  runtime/$([IO.Path]::GetRelativePath($runtime, $f.FullName).Replace('\', '/'))"
 }
@@ -118,6 +122,10 @@ function New-UpdatePackage([string]$suffix, [bool]$withRuntime, [string[]]$expec
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Force (Join-Path $stage 'LinearFrame') | Out-Null
     Get-ChildItem $app -File | Copy-Item -Destination (Join-Path $stage 'LinearFrame')
+    if ($newEngineFiles.Count -gt 0) {
+        New-Item -ItemType Directory -Force (Join-Path $stage 'LinearFrame/engine') | Out-Null
+        foreach ($f in $newEngineFiles) { Copy-Item (Join-Path $app "engine/$f") (Join-Path $stage 'LinearFrame/engine') }
+    }
     if ($withRuntime) { Copy-Item $runtime (Join-Path $stage 'LinearFrame') -Recurse }
     Compress-Archive -Path (Join-Path $stage 'LinearFrame') -DestinationPath $package -CompressionLevel Optimal
     Remove-Item -Recurse -Force $stage
@@ -128,4 +136,15 @@ function New-UpdatePackage([string]$suffix, [bool]$withRuntime, [string[]]$expec
 # download, and it hardly ever changes) is still the right one. Every version since 1.0.2 understands this one.
 New-UpdatePackage 'update' $true $engineLines
 # "-app.zip": only the app's own files (a few MB), for copies that also have the right .NET already (1.2.1 and later).
-New-UpdatePackage 'app' $false ($engineLines + $runtimeLines)
+# (1.4.0 comes with a newer .NET than any copy has: nobody could take it.)
+Remove-Item (Join-Path $dist "LinearFrame-$version-app.zip*") -ErrorAction SilentlyContinue
+if ($version -notmatch '^1\.4\.0($|-)') { New-UpdatePackage 'app' $false ($engineLines + $runtimeLines) }
+
+# FFmpeg's decoders read files from anywhere: a release should not carry one that has been mended since
+try {
+    $newest = "$(Invoke-RestMethod 'https://www.gyan.dev/ffmpeg/builds/release-version' -TimeoutSec 15)".Trim() # ("9.1" comes back as a number)
+    $ours = (Get-Content (Join-Path $root 'deps/ffmpeg/VERSION.txt') -Raw).Trim()
+    if ($ours -notlike "ffmpeg-$newest-*") { Write-Warning "FFmpeg $newest is out, this package holds $ours - see https://ffmpeg.org/security.html and scripts/fetch-deps.ps1" }
+    else { Write-Host "FFmpeg $newest is the newest release" }
+}
+catch { Write-Host "(FFmpeg's newest version could not be looked up)" }

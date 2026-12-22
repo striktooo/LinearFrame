@@ -48,6 +48,7 @@ public partial class App
         {
             cleanup.Stop();
             if (!_updateBusy && _updateRoot == null) Task.Run(Updater.Cleanup);
+            Task.Run(TempFiles.Tidy);
         };
         cleanup.Start();
 
@@ -193,6 +194,14 @@ public partial class App
     {
         if (_updateRoot == null || AvailableUpdate == null) return;
         var v = AvailableUpdate.Version;
+        if (!CloseWork())
+        {
+            // somebody is in the middle of an edit and keeps it: the update goes in when those windows are closed
+            SetUpdateStatus(L.F("Update.Waiting", v));
+            ScheduleInstall();
+            return;
+        }
+        Player.Ffmpeg.EndStandby(); // (its file may be among those that are replaced)
         if (!Updater.Apply(_updateRoot))
         {
             _updateRoot = null;
@@ -202,7 +211,8 @@ public partial class App
         }
         Log.Info($"Restarting into {v}");
 
-        // hand the single-instance lock, tray icon and hotkeys over to the new process
+        // hand the settings, single-instance lock, tray icon and hotkeys over to the new process
+        AppSettings.Flush();
         _hotkeys?.UnregisterAll();
         VirtualScreen.Park();
         _tray?.Dispose();

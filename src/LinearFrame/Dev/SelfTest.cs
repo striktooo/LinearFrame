@@ -167,7 +167,7 @@ internal static class SelfTest
         return cases.Count - ok;
     }
 
-    /// <summary>Renders some text and reads it back with Windows OCR (LinearFrame.exe --ocr-test dir).</summary>
+    /// <summary>Renders some text and reads it back (LinearFrame.exe --ocr-test dir).</summary>
     private static int OcrTest(string dir)
     {
         Directory.CreateDirectory(dir);
@@ -214,6 +214,24 @@ internal static class SelfTest
         return fails;
     }
 
+    /// <summary>How many letters have to be changed, added or taken out to get from one text to the other.</summary>
+    private static int Distance(string a, string b)
+    {
+        var row = Enumerable.Range(0, b.Length + 1).ToArray();
+        for (int i = 1; i <= a.Length; i++)
+        {
+            int corner = row[0];
+            row[0] = i;
+            for (int j = 1; j <= b.Length; j++)
+            {
+                int up = row[j];
+                row[j] = Math.Min(Math.Min(row[j], row[j - 1]) + 1, corner + (a[i - 1] == b[j - 1] ? 0 : 1));
+                corner = up;
+            }
+        }
+        return row[^1];
+    }
+
     /// <summary>A "photo" of a label: a sheet of paper turned 7° on a brown table, camera noise over it all.</summary>
     private static BitmapSource MakePhotoLabel(string[] lines, string? upright = null)
     {
@@ -253,33 +271,46 @@ internal static class SelfTest
         return px.ToBitmap();
     }
 
-    /// <summary>OCR of one picture: the text, the time, and a copy with the found words framed (LinearFrame.exe --ocr-file pic outDir).</summary>
+    /// <summary>
+    /// OCR of one picture: the text, the time, and a copy with the found words framed (LinearFrame.exe --ocr-file pic outDir).
+    /// With a text file that lists pictures, one per line: each one's text in outDir\name\ocr.txt.
+    /// </summary>
     private static int OcrFile(string file, string outDir)
     {
+        if (file.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var pic in File.ReadAllLines(file).Where(l => l.Length > 0)) OcrFile(pic, Path.Combine(outDir, Path.GetFileNameWithoutExtension(pic)));
+            return 0;
+        }
         Directory.CreateDirectory(outDir);
         var bmp = ImageIO.LoadFull(file) ?? throw new Exception("cannot load " + file);
         var px = PixelBuffer.FromBitmap(bmp);
         TextRecognizer.Recognize(new PixelBuffer(64, 64)); // engine start-up outside the timing
+        PaddleOcr.Trace = true;
         var sb = new StringBuilder();
         OcrText? r = null;
         // LF_OCR_RUNS=3: the same picture several times (the first run of a size is slower)
         int runs = int.TryParse(Environment.GetEnvironmentVariable("LF_OCR_RUNS"), out int n) ? Math.Clamp(n, 1, 10) : 1;
         for (int run = 0; run < runs; run++)
         {
+            using var self = Process.GetCurrentProcess();
+            var cpu = self.TotalProcessorTime;
             var sw = Stopwatch.StartNew();
             r = TextRecognizer.Recognize(px);
             long ms = sw.ElapsedMilliseconds;
+            self.Refresh();
+            cpu = self.TotalProcessorTime - cpu;
             // what the process keeps afterwards (managed garbage collected first: the rest is the engines' memory)
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            using var self = Process.GetCurrentProcess();
-            sb.AppendLine($"{Path.GetFileName(file)} {px.Width}x{px.Height}: {ms} ms, {r?.Lines.Count ?? 0} lines, {r?.Lines.Sum(l => l.Words.Count) ?? 0} words, private {self.PrivateMemorySize64 >> 20} MB after · {PaddleOcr.LastTimings}");
+            self.Refresh();
+            sb.AppendLine($"{Path.GetFileName(file)} {px.Width}x{px.Height}: {ms} ms, {cpu.TotalMilliseconds:0} ms CPU, {r?.Lines.Count ?? 0} lines, {r?.Lines.Sum(l => l.Words.Count) ?? 0} words, private {self.PrivateMemorySize64 >> 20} MB after · {PaddleOcr.LastTimings}");
         }
         if (r != null)
             foreach (var l in r.Lines) sb.AppendLine($"[{l.Box.X:0},{l.Box.Y:0} {l.Box.Width:0}x{l.Box.Height:0}] {l.Text}");
-        sb.AppendLine().AppendLine("Every line PP-OCR found: its score and reading | Windows' reading (* = taken)");
-        foreach (var (c, text, score, win, winWon) in PaddleOcr.LastLines)
-            sb.AppendLine(FormattableString.Invariant($"  {score:0.00} [{c.Min(p => p.X):0},{c.Min(p => p.Y):0}-{c.Max(p => p.X):0},{c.Max(p => p.Y):0}]  {(winWon ? "" : "*")}{text}  |  {(winWon ? "*" : "")}{win}"));
+        sb.AppendLine().AppendLine("Every line PP-OCR found: how sure, by whom, the reading | the quick reader's (- = not shown)");
+        foreach (var (c, text, score, by, quick, shown) in PaddleOcr.LastLines)
+            sb.AppendLine(FormattableString.Invariant($" {(shown ? " " : "-")}{score:0.00} {by} [{c.Min(p => p.X):0},{c.Min(p => p.Y):0}-{c.Max(p => p.X):0},{c.Max(p => p.Y):0}]  {text}{(quick == text ? "" : "  |  " + quick)}"));
         File.WriteAllText(Path.Combine(outDir, "ocr.txt"), sb.ToString());
         var dv = new DrawingVisual();
         using (var dc = dv.RenderOpen())
@@ -292,7 +323,7 @@ internal static class SelfTest
                 foreach (var l in r.Lines)
                     foreach (var w in l.Words) dc.DrawRectangle(fill, pen, w.Box);
             // the detector's lines: blue when read, red when dropped
-            foreach (var (c, _, score, _, _) in PaddleOcr.LastLines)
+            foreach (var (c, _, _, _, _, shown) in PaddleOcr.LastLines)
             {
                 var g = new StreamGeometry();
                 using (var ctx = g.Open())
@@ -300,7 +331,7 @@ internal static class SelfTest
                     ctx.BeginFigure(c[0], false, true);
                     ctx.PolyLineTo(c.Skip(1).ToList(), true, false);
                 }
-                dc.DrawGeometry(null, new Pen(score >= 0.5f ? Brushes.DeepSkyBlue : Brushes.Red, t * 0.6), g);
+                dc.DrawGeometry(null, new Pen(shown ? Brushes.DeepSkyBlue : Brushes.Red, t * 0.6), g);
             }
         }
         Save(RenderVisual(dv, px.Width, px.Height), Path.Combine(outDir, "ocr-boxes.png"));
@@ -695,7 +726,8 @@ internal static class SelfTest
         {
             var (cls, name) = HdSetup.InfClass(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "INF", "display.inf"));
             if (name != "Display" || cls != new Guid("4d36e968-e325-11ce-bfc1-08002be10318")) throw new Exception($"display.inf → {name} {cls}");
-            bool present = HdSetup.DevicePresent();
+            bool present = HdSetup.DevicePresent(), gone = HdSetup.DeviceGone();
+            if (present && gone) throw new Exception("the virtual screen is there and gone at the same time");
             var own = System.Xml.Linq.XDocument.Parse(HdSetup.SettingsXml(null));
             var kept = System.Xml.Linq.XDocument.Parse(HdSetup.SettingsXml(
                 "<?xml version='1.0' encoding='utf-8'?><vdd_settings><monitors><count>3</count></monitors><global><g_refresh_rate>60</g_refresh_rate><g_refresh_rate>144</g_refresh_rate></global>" +
@@ -708,7 +740,7 @@ internal static class SelfTest
                 if (!res.Any(r => r.Element("width")!.Value == "7680" && r.Element("height")!.Value == "4320")) throw new Exception("8K mode missing");
             }
             if (kept.Root!.Element("options")?.Element("HardwareCursor")?.Value != "true") throw new Exception("the driver's own settings were not kept");
-            return $"display.inf → {name}; driver present: {present}; settings XML ok";
+            return $"display.inf → {name}; driver present: {present}, known to Windows: {!gone}; settings XML ok";
         });
 
         Check("HD: live round-trip of a window via another monitor (mechanics only, same scaling)", () =>
@@ -1038,6 +1070,113 @@ internal static class SelfTest
             return "unused build removed, a build in use left whole (also its not-yet-loaded files), removed once it is free";
         });
 
+        Check("update: a package goes in as a whole or not at all", () =>
+        {
+            string app = Path.Combine(dir, "upd-apply"), pkg = Path.Combine(dir, "upd-pkg");
+            foreach (var d in new[] { app, pkg }) if (Directory.Exists(d)) Directory.Delete(d, true);
+            void Put(string root, string file, string text)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(root, file))!);
+                File.WriteAllText(Path.Combine(root, file), text);
+            }
+            string Now() => string.Join(" ", Directory.EnumerateFiles(app, "*", SearchOption.AllDirectories).Order(StringComparer.Ordinal)
+                .Select(f => Path.GetRelativePath(app, f).Replace('\\', '/') + "=" + File.ReadAllText(f)));
+            Put(app, "LinearFrame.exe", "1"); Put(app, "LinearFrame.dll", "1"); Put(app, "engine/a.onnx", "1"); Put(app, "mine.txt", "m");
+            Put(pkg, "LinearFrame.exe", "2"); Put(pkg, "LinearFrame.dll", "2"); Put(pkg, "engine/new.onnx", "2");
+            string before = Now();
+            using (new FileStream(Path.Combine(app, "LinearFrame.exe"), FileMode.Open, FileAccess.Read, FileShare.Read))
+                if (Updater.Apply(pkg, app)) throw new Exception("an update went in although a file could not be replaced");
+            if (Now() != before) throw new Exception($"a failed update left the folder changed: {Now()} (was {before})");
+            if (!Updater.Apply(pkg, app)) throw new Exception("the update did not go in");
+            const string after = "LinearFrame.dll=2 LinearFrame.dll.old=1 LinearFrame.exe=2 LinearFrame.exe.old=1 engine/a.onnx=1 engine/new.onnx=2 mine.txt=m";
+            if (Now() != after) throw new Exception($"after the update: {Now()}");
+            return "a locked file: everything as it was; otherwise all files new, the old ones aside";
+        });
+
+        Check("update: cleaning up afterwards takes LinearFrame's own leftovers and nobody else's", () =>
+        {
+            string app = Path.Combine(dir, "upd-clean");
+            if (Directory.Exists(app)) Directory.Delete(app, true);
+            string id = Guid.NewGuid().ToString("N");
+            string[] ours =
+            {
+                "LinearFrame.exe.old", $"LinearFrame.exe.{id}.old", "LinearFrame.dll.new", "CZYTAJ - README.txt.old", "engine/libmpv-2.dll.old",
+                "runtime/shared/x/10.0.9/core.dll.old", "engine/ch_PP-OCRv5_det_mobile.onnx", "engine/ppocrv5_latin_dict.txt",
+            };
+            // (somebody runs it right out of the Downloads folder)
+            string[] theirs = { "report.docx.old", "Photos/2019.zip.old", "LinearFrame.exe", "engine/libmpv-2.dll", "backup.new", "LinearFrame.txt.old", $"notes.{id}.old", "old/LinearFrame.exe.old" };
+            foreach (var f in ours.Concat(theirs))
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(app, f))!);
+                File.WriteAllText(Path.Combine(app, f), "x");
+            }
+            int n = Updater.RemoveLeftovers(app);
+            var lost = theirs.Where(f => !File.Exists(Path.Combine(app, f))).ToList();
+            var left = ours.Where(f => File.Exists(Path.Combine(app, f))).ToList();
+            if (lost.Count > 0) throw new Exception("deleted, though not ours: " + string.Join(", ", lost));
+            if (left.Count > 0) throw new Exception("still there: " + string.Join(", ", left));
+            if (n != ours.Length || Updater.RemoveLeftovers(app) != 0) throw new Exception($"{n} removed, expected {ours.Length} and none the second time");
+            string page = Updater.PageOf("https://github.com/striktooo/LinearFrame/releases/tag/v9.9.9");
+            if (!page.EndsWith("/v9.9.9") || new[] { null, "", "file:///c:/windows/system32/calc.exe", "https://github.com/striktooo/LinearFrame.evil.example/x", "http://github.com/striktooo/LinearFrame/x" }
+                    .Any(u => Updater.PageOf(u) != Updater.ReleasesPage)) throw new Exception("a release page elsewhere was accepted");
+            return $"{n} of ours removed, {theirs.Length} other files untouched; release pages only on the project's own address";
+        });
+
+        Check("settings: written as a whole in the background, a damaged file is kept aside", () =>
+        {
+            string file = Path.Combine(dir, "store", "settings.json");
+            if (Directory.Exists(Path.GetDirectoryName(file)!)) Directory.Delete(Path.GetDirectoryName(file)!, true);
+            Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+            var store = new SafeFile(file);
+            var clock = Stopwatch.StartNew();
+            Parallel.For(0, 200, i => store.Write("text " + i));
+            store.Write("the last one, żółć");
+            double asked = clock.Elapsed.TotalMilliseconds;
+            store.Flush();
+            if (File.ReadAllText(file) != "the last one, żółć" || File.Exists(file + ".tmp")) throw new Exception("the newest text is not in the file: " + File.ReadAllText(file));
+            // somebody else holds the file: no error for the caller, and the next save gets it right
+            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None)) { store.Write("held"); store.Flush(); }
+            store.Write("held");
+            store.Flush();
+            if (File.ReadAllText(file) != "held") throw new Exception("not written after the file was free again");
+            // a file cut off in the middle: the defaults are used, and what was there is still there
+            const string half = "{ \"Language\": \"pl\", \"SaveFolder\": \"D:\\\\Zrz";
+            File.WriteAllText(file, half);
+            var s = AppSettings.Load(file);
+            if (s.SaveFolder != null || !File.Exists(file + ".bad") || File.ReadAllText(file + ".bad") != half) throw new Exception("the damaged file was not kept");
+            return $"201 saves asked for in {asked:0.0} ms, the newest one is in the file; damaged file kept as settings.json.bad";
+        });
+
+        Check("player: a file that only points somewhere else is not followed", () => References(Path.Combine(dir, "refs")));
+
+        Check("HD: only the pinned driver package, unpacked and untouched, goes to Windows", () =>
+        {
+            using var ms = new MemoryStream();
+            using (var a = new System.IO.Compression.ZipArchive(ms, System.IO.Compression.ZipArchiveMode.Create, true))
+                foreach (var (n, t) in new[] { ("Driver/MttVDD.inf", "inf"), ("Driver/MttVDD.dll", "library"), ("vdd_settings.xml", "<x/>"), ("../outside.txt", "no") })
+                    using (var w = new StreamWriter(a.CreateEntry(n).Open())) w.Write(t);
+            byte[] zip = ms.ToArray();
+            string d = Path.Combine(dir, "hd-pkg", "unpacked");
+            if (Directory.Exists(d)) Directory.Delete(d, true);
+            HdSetup.Unpack(zip, d);
+            if (File.Exists(Path.Combine(dir, "hd-pkg", "outside.txt"))) throw new Exception("a file was unpacked outside the folder");
+            if (!HdSetup.IsAsUnpacked(zip, d)) throw new Exception("the package just unpacked is taken for a changed one");
+            File.WriteAllText(Path.Combine(d, "Driver", "MttVDD.dll"), "Library");
+            if (HdSetup.IsAsUnpacked(zip, d)) throw new Exception("a changed file was not noticed");
+            HdSetup.Unpack(zip, d);
+            File.Delete(Path.Combine(d, "Driver", "MttVDD.inf"));
+            if (HdSetup.IsAsUnpacked(zip, d)) throw new Exception("a missing file was not noticed");
+            // the elevated step itself refuses what is not the pinned package (it says so before it touches anything)
+            HdSetup.Unpack(zip, d);
+            File.WriteAllBytes(Path.Combine(d, "package.zip"), zip);
+            string log = Path.Combine(d, "hd-setup.log"), other = Path.Combine(d, "hosts");
+            int code = HdSetup.RunElevated(new[] { "--hd-setup", "install", Path.Combine(d, "Driver", "MttVDD.inf"), log });
+            if (code != 1392 || !File.ReadAllText(log).Contains("not the driver")) throw new Exception($"exit code {code}");
+            HdSetup.RunElevated(new[] { "--hd-setup", "nothing", "-", other });
+            if (File.Exists(other)) throw new Exception("the elevated copy wrote to a file that is not its log");
+            return "changed, missing and foreign files refused; the log goes to the log only";
+        });
+
         Check("rehearsal: a clip and a picture are opened out of sight - nothing shows, nothing takes the focus, nothing is kept", () =>
         {
             var (clip, picture) = App.RehearsalFiles();
@@ -1049,6 +1188,8 @@ internal static class SelfTest
             int recent = s.RecentMedia.Count;
             var seen = new HashSet<string>();
             int inFront = 0, looks = 0;
+            var before = Native.GetForegroundWindow();
+            var fronts = new HashSet<string>();
             // while a rehearsal runs: every window of ours that is "shown" must be out of sight (cloaked) and never in front
             void Look()
             {
@@ -1061,7 +1202,7 @@ internal static class SelfTest
                     if (h == IntPtr.Zero) continue;
                     Native.DwmGetWindowAttribute(h, Native.DWMWA_CLOAKED, out int cloaked, sizeof(int));
                     if (cloaked == 0) seen.Add(w.Title);
-                    if (h == front) inFront++;
+                    if (h == front && front != before) { inFront++; fronts.Add($"{w.GetType().Name} \"{w.Title}\""); }
                 }
             }
 
@@ -1075,7 +1216,7 @@ internal static class SelfTest
             Pump(TimeSpan.FromMilliseconds(300), () => { Look(); return false; });
 
             if (seen.Count > 0) throw new Exception("could be seen: " + string.Join(", ", seen));
-            if (inFront > 0) throw new Exception($"a rehearsal window was the window in front ({inFront} times)");
+            if (inFront > 0) throw new Exception($"a rehearsal window was the window in front ({inFront} times: {string.Join(", ", fronts)}; before: {WindowHelper.Describe(before)})");
             if (pw.IsVisible || vw.IsVisible) throw new Exception("a rehearsal window stayed open");
             if (s.PlayerMuted != muted || s.PlayerVolume != volume) throw new Exception("the rehearsal changed the player's sound settings");
             if (s.RecentMedia.Count != recent) throw new Exception("the rehearsal clip was added to the recent files");
@@ -1083,6 +1224,8 @@ internal static class SelfTest
             if (viewer.Contains("could not")) throw new Exception("the picture was not read: " + viewer);
             return $"clip in {player}; picture in {viewer}; looked {looks} times: nothing visible, nothing in front";
         });
+
+        Check("windows: messages, previews and questions sit where they belong on every screen and leave the keyboard alone", () => SmallWindows());
 
         Check("overlay: cost of drawing one frame without the GPU (1920×1080)", () =>
         {
@@ -1382,6 +1525,96 @@ internal static class SelfTest
             return t.Replace("\n", " / ");
         });
 
+        Check("text recognition: nine other languages come back in their own letters (Russian, Arabic, Japanese...)", () =>
+        {
+            if (!PaddleOcr.Available) throw new Exception("PP-OCR missing in the engine folder");
+            var texts = new (string Name, string Text)[]
+            {
+                ("Russian", "Заказ отправлен и будет доставлен в пятницу\nНастройки сохранены, перезапустите приложение"),
+                ("Ukrainian", "Щоб продовжити, введіть свій пароль\nЗберегти зміни у цьому файлі?"),
+                ("Greek", "Η παραγγελία σας έχει αποσταλεί\nΑποθήκευση των αλλαγών πριν την έξοδο"),
+                ("Arabic", "تم إرسال طلبك وسيصل يوم الجمعة\nيرجى إدخال كلمة المرور الصحيحة"),
+                ("Hindi", "आपका ऑर्डर भेज दिया गया है\nकृपया अपना पासवर्ड दर्ज करें"),
+                ("Thai", "กรุณากรอกรหัสผ่านของคุณ\nบันทึกการเปลี่ยนแปลงแล้ว"),
+                ("Korean", "주문하신 상품이 발송되었습니다\n올바른 비밀번호를 입력하세요"),
+                ("Japanese", "設定を保存しました\nアプリを再起動してください"),
+                ("Chinese", "您的订单已经发货了\n请输入有效的密码"),
+            };
+            var report = new List<string>();
+            var bad = new List<string>();
+            foreach (var (name, text) in texts)
+            {
+                var ft = new FormattedText(text, CultureInfo.InvariantCulture, name == "Arabic" ? FlowDirection.RightToLeft : FlowDirection.LeftToRight, new Typeface("Segoe UI"), 24, Brushes.Black, 1.0);
+                int w = (int)ft.Width + 60, h = (int)ft.Height + 40;
+                var dv = new DrawingVisual();
+                using (var dc = dv.RenderOpen())
+                {
+                    dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, w, h));
+                    dc.DrawText(ft, new Point(name == "Arabic" ? w - 30 : 30, 20));
+                }
+                var r = TextRecognizer.Recognize(PixelBuffer.FromBitmap(RenderVisual(dv, w, h))) ?? throw new Exception("no OCR");
+                string got = new(r.Text.Where(c => !char.IsWhiteSpace(c)).ToArray()), want = new(text.Where(c => !char.IsWhiteSpace(c)).ToArray());
+                double wrong = Distance(got, want) / (double)want.Length;
+                report.Add($"{name} {wrong * 100:0} %");
+                if (wrong > 0.1 || r.Lines.Count != 2) bad.Add($"{name}: {r.Text.Replace(Environment.NewLine, " / ")}");
+            }
+            if (bad.Count > 0) throw new Exception(string.Join(" | ", bad));
+            return "letters wrong: " + string.Join(", ", report);
+        });
+
+        Check("text recognition: a single word in another script is read too (a small selection)", () =>
+        {
+            if (!PaddleOcr.Available) throw new Exception("PP-OCR missing in the engine folder");
+            var bad = new List<string>();
+            var words = new[] { "Привет", "Введите пароль", "Сохранить", "Αποθήκευση", "비밀번호", "บันทึก", "كلمة المرور", "حفظ", "पासवर्ड", "設定", "保存", "Zapisz", "Anuluj", "OK", "Settings", "Zażółć" };
+            foreach (var word in words)
+            {
+                bool rtl = word[0] is >= '\u0600' and <= '\u06ff';
+                var ft = new FormattedText(word, CultureInfo.InvariantCulture, rtl ? FlowDirection.RightToLeft : FlowDirection.LeftToRight, new Typeface("Segoe UI"), 22, Brushes.Black, 1.0);
+                int w = (int)ft.Width + 40, h = (int)ft.Height + 24;
+                var dv = new DrawingVisual();
+                using (var dc = dv.RenderOpen())
+                {
+                    dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, w, h));
+                    dc.DrawText(ft, new Point(rtl ? w - 20 : 20, 12));
+                }
+                var pic = RenderVisual(dv, w, h);
+                Save(pic, Path.Combine(dir, $"ocr-word-{Array.IndexOf(words, word):00}.png"));
+                var r = TextRecognizer.Recognize(PixelBuffer.FromBitmap(pic)) ?? throw new Exception("no OCR");
+                if (Distance(r.Text, word) > word.Length / 6) bad.Add($"{word} → {(r.IsEmpty ? "nothing" : r.Text.Replace(Environment.NewLine, " / "))}");
+            }
+            if (bad.Count > 2) throw new Exception(string.Join(", ", bad)); // (a word or two of eight letters may go wrong; most must not)
+            return $"{words.Length - bad.Count} of {words.Length}{(bad.Count > 0 ? "; not: " + string.Join(", ", bad) : "")}";
+        });
+
+        Check("text recognition: the pictures on buttons aren't taken for letters", () =>
+        {
+            // Windows' own icons (menu, close, settings, search, bin, copy, save, share, heart, bell...), as in a toolbar
+            const string icons = "\uE700\uE711\uE713\uE721\uE74D\uE8C8\uE74E\uE72D\uEB51\uEA8F\uE80F\uE77B\uE715\uE787\uE8B7\uE896\uE72C\uE73E";
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, 900, 220));
+                for (int i = 0; i < icons.Length; i++)
+                    dc.DrawText(new FormattedText(icons[i].ToString(), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, new Typeface("Segoe MDL2 Assets"), 20, Brushes.Black, 1.0), new Point(24 + i * 47, 20));
+                double y = 70;
+                foreach (var t in new[] { "Ustawienia aplikacji", "Zapisz zmiany w pliku", "Udostępnij znajomym" })
+                {
+                    dc.DrawText(new FormattedText("\uE713", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, new Typeface("Segoe MDL2 Assets"), 18, Brushes.DimGray, 1.0), new Point(24, y + 3));
+                    dc.DrawText(new FormattedText(t, CultureInfo.GetCultureInfo("pl-PL"), FlowDirection.LeftToRight, new Typeface("Segoe UI"), 17, Brushes.Black, 1.0), new Point(62, y));
+                    y += 46;
+                }
+            }
+            var pic = RenderVisual(dv, 900, 220);
+            Save(pic, Path.Combine(dir, "ocr-icons.png"));
+            var r = TextRecognizer.Recognize(PixelBuffer.FromBitmap(pic)) ?? throw new Exception("no OCR");
+            string all = r.Text.Replace(Environment.NewLine, " / ");
+            foreach (var t in new[] { "Ustawienia aplikacji", "Zapisz zmiany w pliku", "Udostępnij znajomym" }) if (!all.Contains(t)) throw new Exception($"\"{t}\" missing: {all}");
+            int stray = r.Lines.Sum(l => l.Words.Sum(w => w.Text.Length)) - "UstawieniaaplikacjiZapiszzmianywplikuUdostępnijznajomym".Length;
+            if (stray > 4) throw new Exception($"{stray} letters too many: {all}");
+            return $"{stray} stray of {icons.Length + 3} icons: {all}";
+        });
+
         Check("text recognition: a photographed label (turned, noisy) - PP-OCR finds the lines, Polish letters right", () =>
         {
             if (!PaddleOcr.Available) throw new Exception("PP-OCR missing in the engine folder");
@@ -1397,7 +1630,7 @@ internal static class SelfTest
             bool upright = got.Any(l => l.Replace(" ", "").Contains(number));
             if (hit < want.Count - 1 || r.Lines.Count != lines.Length + 1 || !upright)
                 throw new Exception($"{hit}/{want.Count} words, {r.Lines.Count} lines, upright number {(upright ? "read" : "missing")}: {string.Join(" / ", got)}");
-            return $"{hit}/{want.Count} words + the upright number ({why}) · {PaddleOcr.LastTimings}";
+            return $"{hit}/{want.Count} words + the upright number{(hit < want.Count ? " (not: " + string.Join(", ", want.Where(w => !have.Contains(w))) + ")" : "")} ({why}) · {PaddleOcr.LastTimings}";
         });
 
         Check("QR: the speckle filter (3×3 median) gives exactly the middle value, at every picture width", () =>
@@ -1544,7 +1777,11 @@ internal static class SelfTest
             }
         });
 
-        Check("photo editor: a phone photo opens centred and whole", () =>
+        Check("photo editor: an edited photo never spoils the original", () => SavedPhotos(Path.Combine(dir, "edited")));
+
+        Check("photo editor: what is blurred can't be worked out from the squares", () => MosaicKeepsSecrets(dir));
+
+        Check("photo editor: a phone photo opens centred and whole, on every screen", () =>
         {
             var pics = Path.Combine(dir, "pictures");
             Directory.CreateDirectory(pics);
@@ -1555,11 +1792,23 @@ internal static class SelfTest
                 ed.Show();
                 Pump(TimeSpan.FromSeconds(2), () => false);
                 var sc = ed.Scroller;
+                var hwnd = new System.Windows.Interop.WindowInteropHelper(ed).Handle;
+                // on the screen it opened on, and then moved to each of the others (they may scale things differently)
+                foreach (var m in MonitorInfo.All())
+                {
+                    Native.SetWindowPos(hwnd, IntPtr.Zero, m.Bounds.X + m.Bounds.Width / 8, m.Bounds.Y + m.Bounds.Height / 8, m.Bounds.Width * 3 / 4, m.Bounds.Height * 3 / 4, 0x0014);
+                    Pump(TimeSpan.FromMilliseconds(500), () => false);
+                    var at = ed.View.TranslatePoint(new Point(0, 0), sc);
+                    double right = sc.ViewportWidth - at.X - ed.View.ActualWidth, below = sc.ViewportHeight - at.Y - ed.View.ActualHeight;
+                    if (sc.ComputedVerticalScrollBarVisibility == Visibility.Visible || Math.Abs(at.X - right) > 2 || Math.Abs(at.Y - below) > 2 || Math.Min(at.X, at.Y) > 49)
+                        throw new Exception($"moved to {m.Bounds}: picture {ed.View.ActualWidth:0}x{ed.View.ActualHeight:0} in {sc.ViewportWidth:0}x{sc.ViewportHeight:0} at margins L{at.X:0} T{at.Y:0} R{right:0} B{below:0}");
+                }
                 var tl = ed.View.TranslatePoint(new Point(0, 0), sc);
                 double l = tl.X, t = tl.Y, r = sc.ViewportWidth - tl.X - ed.View.ActualWidth, b = sc.ViewportHeight - tl.Y - ed.View.ActualHeight;
                 bool bars = sc.ComputedHorizontalScrollBarVisibility == Visibility.Visible || sc.ComputedVerticalScrollBarVisibility == Visibility.Visible;
-                Native.GetWindowRect(new System.Windows.Interop.WindowInteropHelper(ed).Handle, out var wr);
-                Save(ScreenCapturer.CaptureBitmap(new Int32Rect(wr.Left, wr.Top, wr.Width, wr.Height)), Path.Combine(dir, "photo-editor.png"));
+                Native.GetWindowRect(hwnd, out var wr);
+                // (a copy that must not be seen has nothing on the screen to take a picture of)
+                if (!AppPaths.Ghost) Save(ScreenCapturer.CaptureBitmap(new Int32Rect(wr.Left, wr.Top, wr.Width, wr.Height)), Path.Combine(dir, "photo-editor.png"));
                 string info = $"window {wr.Width}x{wr.Height}, viewport {sc.ViewportWidth:0}x{sc.ViewportHeight:0}, picture {ed.View.ActualWidth:0}x{ed.View.ActualHeight:0} at margins L{l:0} T{t:0} R{r:0} B{b:0}, scrollbars {bars}, zoom {ed.View.Zoom:0.###}";
                 if (bars || Math.Abs(l - r) > 2 || Math.Abs(t - b) > 2) throw new Exception(info);
                 return info;
@@ -1590,6 +1839,347 @@ internal static class SelfTest
         using var fs = File.Create(path);
         enc.Save(fs);
         return path;
+    }
+
+    /// <summary>
+    /// The screens of one PC may enlarge things differently. A window begins with the main screen's scaling: what it says
+    /// about its size and place is wrong on the others, and WPF activates a window when it gets to one of those.
+    /// </summary>
+    private static string SmallWindows()
+    {
+        static Native.RECT RectOf(Window w) { Native.GetWindowRect(new System.Windows.Interop.WindowInteropHelper(w).Handle, out var r); return r; }
+        static T Last<T>(Func<T, bool> which) where T : Window => Application.Current.Windows.OfType<T>().Last(which);
+        var front = Native.GetForegroundWindow();
+        int taken = 0;
+        void Look() { var now = Native.GetForegroundWindow(); if (now != front && Application.Current.Windows.Cast<Window>().Any(w => new System.Windows.Interop.WindowInteropHelper(w).Handle == now)) taken++; }
+        void Wait(int ms) => Pump(TimeSpan.FromMilliseconds(ms), () => { Look(); return false; });
+        var picture = MakeFakeUi(640, 400).ToBitmap();
+        var report = new List<string>();
+        foreach (var m in MonitorInfo.All())
+        {
+            string where = $"{m.Bounds.Width}x{m.Bounds.Height} at {m.Scale * 100:0} %";
+            var wa = m.WorkArea;
+            var host = new Window { Title = "LinearFrame test host", ShowInTaskbar = false, WindowStyle = WindowStyle.None };
+            WindowHelper.MakeUnseen(host);
+            WindowHelper.Attach(host);
+            int hw = wa.Width / 2, hh = wa.Height / 2, hx = wa.X + wa.Width / 5, hy = wa.Y + wa.Height / 5;
+            WindowHelper.PlaceAt(host, new Native.RECT(hx, hy, hx + hw, hy + hh), m.Scale);
+            try
+            {
+                host.Show();
+                Wait(250);
+                var at = RectOf(host);
+                if (Math.Abs(at.Left - hx) > 1 || Math.Abs(at.Top - hy) > 1 || Math.Abs(at.Width - hw) > 1 || Math.Abs(at.Height - hh) > 1) throw new Exception($"{where}: a window put at {hx},{hy} {hw}x{hh} is at {at.Left},{at.Top} {at.Width}x{at.Height}");
+
+                // a message over a window: in its middle
+                Hud.Show("Test", "check", host);
+                var hud = Last<Window>(w => w.Title == "LinearFrame.Hud");
+                Wait(250);
+                var r = RectOf(hud);
+                if (Math.Abs(r.Left + r.Width / 2 - (hx + hw / 2)) > 2 || Math.Abs(r.Top + r.Height / 2 - (hy + hh / 2)) > 2 || Math.Abs(r.Width - hud.ActualWidth * m.Scale) > 2)
+                    throw new Exception($"{where}: the message is at {r.Left},{r.Top} {r.Width}x{r.Height}, its window at {hx},{hy} {hw}x{hh}");
+                hud.Close();
+
+                // the preview of a capture: in the lower right corner of the screen it was taken on
+                CaptureToast.Show(picture, null, m);
+                var toast = Last<CaptureToast>(_ => true);
+                Wait(300);
+                r = RectOf(toast);
+                int gap = (int)(4 * m.Scale);
+                if (Math.Abs(r.Right - (wa.X + wa.Width - gap)) > 2 || Math.Abs(r.Bottom - (wa.Y + wa.Height - gap)) > 2 || Math.Abs(r.Width - toast.ActualWidth * m.Scale) > 2)
+                    throw new Exception($"{where}: the preview is at {r.Left},{r.Top} {r.Width}x{r.Height}, the corner at {wa.X + wa.Width},{wa.Y + wa.Height}");
+                toast.Close();
+
+                // a question: exactly over its window (it is asked by a dialog, so it is looked at from a timer)
+                string? wrong = "the question never came";
+                var look = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(400) };
+                look.Tick += (_, _) =>
+                {
+                    look.Stop();
+                    var alert = Application.Current.Windows.OfType<AlertWindow>().LastOrDefault();
+                    if (alert == null) return;
+                    var a = RectOf(alert);
+                    double edge = 10 * m.Scale; // (a window's invisible border, for the mouse)
+                    wrong = Math.Abs(a.Left - at.Left) > edge || Math.Abs(a.Top - at.Top) > edge || Math.Abs(a.Right - at.Right) > edge || Math.Abs(a.Bottom - at.Bottom) > edge
+                        ? $"{where}: the question is at {a.Left},{a.Top} {a.Width}x{a.Height}, its window at {hx},{hy} {hw}x{hh}" : null;
+                    alert.Close();
+                };
+                look.Start();
+                AlertWindow.Ask(host, "Test", "Test", "OK");
+                look.Stop();
+                if (wrong != null) throw new Exception(wrong);
+                report.Add(where);
+            }
+            finally { host.Close(); }
+        }
+        if (taken > 0) throw new Exception($"one of them was the window in front ({taken} times)");
+        return string.Join(", ", report) + ": message, preview and question in place, the keyboard stayed where it was";
+    }
+
+    /// <summary>
+    /// A four-digit PIN is blurred and then guessed the way the tools for it do: every possible PIN is drawn and blurred
+    /// too, and the one whose squares come closest wins. With plain averages the right one is always first; now it has
+    /// to be lost among the ten thousand - even for somebody who knows exactly how the squares are made.
+    /// </summary>
+    private static string MosaicKeepsSecrets(string dir)
+    {
+        const int W = 200, H = 60, Block = 6;
+        var area = new Int32Rect(64, 18, 52, 24);
+        var face = new Typeface("Segoe UI");
+        double step = new FormattedText("0", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, 16, Brushes.Black, 1).WidthIncludingTrailingWhitespace;
+        PixelBuffer Draw(string? digits, int only = -1)
+        {
+            var dv = new DrawingVisual();
+            using (var dc = dv.RenderOpen())
+            {
+                dc.DrawRectangle(Brushes.White, null, new Rect(0, 0, W, H));
+                for (int i = 0; digits != null && i < digits.Length; i++)
+                    if (only < 0 || only == i)
+                        dc.DrawText(new FormattedText(digits[i].ToString(), CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, 16, Brushes.Black, 1), new Point(71 + i * step, 19));
+            }
+            var rtb = new RenderTargetBitmap(W, H, 96, 96, PixelFormats.Pbgra32);
+            rtb.Render(dv);
+            return PixelBuffer.FromBitmap(rtb);
+        }
+        static double[] Light(PixelBuffer b) => Enumerable.Range(0, b.Width * b.Height).Select(i => 0.114 * b.Data[i * 4] + 0.587 * b.Data[i * 4 + 1] + 0.299 * b.Data[i * 4 + 2]).ToArray();
+        // plain averages, as they used to be
+        static double[] Plain(PixelBuffer b, Int32Rect a, int block)
+        {
+            int cols = (a.Width + block - 1) / block, rows = (a.Height + block - 1) / block;
+            var r = new double[cols * rows];
+            var l = Light(b);
+            for (int by = 0; by < rows; by++)
+                for (int bx = 0; bx < cols; bx++)
+                {
+                    double sum = 0;
+                    int n = 0;
+                    for (int y = by * block; y < Math.Min(a.Height, (by + 1) * block); y++)
+                        for (int x = bx * block; x < Math.Min(a.Width, (bx + 1) * block); x++, n++) sum += l[(a.Y + y) * b.Width + a.X + x];
+                    r[by * cols + bx] = sum / n;
+                }
+            return r;
+        }
+        // what the new squares are on average, once chance is taken out - all that somebody trying to undo them can know
+        double[] Expected(PixelBuffer b)
+        {
+            double[]? sum = null;
+            const int Seeds = 300;
+            for (int s = 0; s < Seeds; s++)
+            {
+                var l = Light(ImageOps.Pixelate(b, area, Block, 1_000_000 + s)!);
+                sum ??= new double[l.Length];
+                for (int i = 0; i < l.Length; i++) sum[i] += l[i] / Seeds;
+            }
+            return sum!;
+        }
+        // one digit at one place at a time: the squares of a whole PIN are the sum of its digits'
+        double[] white1 = Plain(Draw(null), area, Block), white2 = Expected(Draw(null));
+        var ink1 = new double[4, 10][];
+        var ink2 = new double[4, 10][];
+        for (int p = 0; p < 4; p++)
+            for (int d = 0; d < 10; d++)
+            {
+                var one = Draw(new string((char)('0' + d), 4), p);
+                ink1[p, d] = Plain(one, area, Block).Zip(white1, (a, b) => a - b).ToArray();
+                ink2[p, d] = Expected(one).Zip(white2, (a, b) => a - b).ToArray();
+            }
+        int Rank(double[] seen, double[] white, double[,][] ink, int truth)
+        {
+            var dist = new double[10000];
+            Parallel.For(0, 10000, c =>
+            {
+                int a = c / 1000, b = c / 100 % 10, e = c / 10 % 10, f = c % 10;
+                double sum = 0;
+                for (int i = 0; i < seen.Length; i++)
+                {
+                    double v = white[i] + ink[0, a][i] + ink[1, b][i] + ink[2, e][i] + ink[3, f][i] - seen[i];
+                    sum += v * v;
+                }
+                dist[c] = sum;
+            });
+            return dist.Count(x => x < dist[truth] - 1e-6) + 1;
+        }
+        var rng = new Random(5);
+        var before = new List<int>();
+        var after = new List<int>();
+        for (int k = 0; k < 60; k++)
+        {
+            int pin = rng.Next(10000);
+            var pic = Draw(pin.ToString("0000", CultureInfo.InvariantCulture));
+            before.Add(Rank(Plain(pic, area, Block), white1, ink1, pin));
+            after.Add(Rank(Light(ImageOps.Pixelate(pic, area, Block, rng.Next())!), white2, ink2, pin));
+        }
+        before.Sort();
+        after.Sort();
+        // how it looks: small writing, a photo-like picture, a big area; the same area drawn twice is the same picture
+        var sample = new PixelBuffer(760, 300);
+        for (int y = 0; y < 300; y++)
+            for (int x = 0; x < 760; x++)
+            {
+                double g = Math.Sin(x / 40.0) * Math.Cos(y / 33.0);
+                int i = (y * 760 + x) * 4;
+                (sample.Data[i], sample.Data[i + 1], sample.Data[i + 2], sample.Data[i + 3]) = y < 90 ? ((byte)250, (byte)250, (byte)250, (byte)255)
+                    : ((byte)(110 + 60 * g), (byte)(120 + 90 * Math.Sin(x / 70.0)), (byte)(170 + 70 * g), (byte)255);
+            }
+        var visual = new DrawingVisual();
+        using (var dc = visual.RenderOpen())
+        {
+            dc.DrawImage(sample.ToBitmap(), new Rect(0, 0, 760, 300));
+            foreach (int y in new[] { 14, 52 })
+                dc.DrawText(new FormattedText("Login:  somebody@example.com    PIN 4921    ABC-123-456", CultureInfo.InvariantCulture, FlowDirection.LeftToRight, face, 18, Brushes.Black, 1), new Point(16, y));
+        }
+        var target = new RenderTargetBitmap(760, 300, 96, 96, PixelFormats.Pbgra32);
+        target.Render(visual);
+        var doc = new MarkupDocument(target);
+        doc.Items.Add(new ShapeAnnotation { Kind = ShapeKind.Pixelate, Rect = new Rect(72, 50, 190, 28) });
+        doc.Items.Add(new ShapeAnnotation { Kind = ShapeKind.Pixelate, Rect = new Rect(275, 50, 90, 28) });
+        doc.Items.Add(new ShapeAnnotation { Kind = ShapeKind.Pixelate, Rect = new Rect(400, 110, 330, 170) });
+        var first = Exporter.Render(doc, ExportSize.Original);
+        Save(first, Path.Combine(dir, "mosaic.png"));
+        doc.Checkpoint();
+        foreach (var s in doc.Items.OfType<ShapeAnnotation>()) s.Mosaic = null;
+        if (!PixelBuffer.FromBitmap(Exporter.Render(doc, ExportSize.Original)).Data.AsSpan().SequenceEqual(PixelBuffer.FromBitmap(first).Data)) throw new Exception("the squares change when the same area is drawn again");
+        var big = new PixelBuffer(3840, 2160);
+        var sw = Stopwatch.StartNew();
+        ImageOps.Pixelate(big, new Int32Rect(0, 0, 3840, 2160), 24, 7);
+        double full = sw.Elapsed.TotalMilliseconds;
+        if (before[50] != 1) throw new Exception($"the test itself is no good: plain squares were not worked out ({string.Join(' ', before)})");
+        if (after[30] < 1500 || after[5] < 100) throw new Exception($"the right PIN comes {string.Join(' ', after)} of 10000");
+        return $"60 PINs, place of the right one among 10000 guesses: before 1st, now {after[5]}-{after[54]} (middle {after[30]}); a whole 4K picture takes {full:0} ms";
+    }
+
+    /// <summary>A colour profile like an iPhone's (Display P3 primaries), smallest form.</summary>
+    private static byte[] WideProfile()
+    {
+        var tags = new List<(string Sig, byte[] Data)>();
+        static byte[] Be(params int[] v) => v.SelectMany(x => new[] { (byte)(x >> 24), (byte)(x >> 16), (byte)(x >> 8), (byte)x }).ToArray();
+        static byte[] A(string s) => Encoding.ASCII.GetBytes(s);
+        static int Fx(double v) => (int)Math.Round(v * 65536);
+        byte[] Xyz(double x, double y, double z) => A("XYZ ").Concat(Be(0, Fx(x), Fx(y), Fx(z))).ToArray();
+        tags.Add(("desc", A("desc").Concat(Be(0, 5)).Concat(A("Wide\0")).Concat(new byte[4 + 4 + 2 + 1 + 67]).ToArray()));
+        tags.Add(("cprt", A("text").Concat(Be(0)).Concat(A("none\0")).ToArray()));
+        tags.Add(("wtpt", Xyz(0.9642, 1, 0.8249)));
+        tags.Add(("rXYZ", Xyz(0.5151, 0.2412, -0.0011)));
+        tags.Add(("gXYZ", Xyz(0.2920, 0.6922, 0.0419)));
+        tags.Add(("bXYZ", Xyz(0.1571, 0.0666, 0.7841)));
+        foreach (var c in "rgb") tags.Add((c + "TRC", A("curv").Concat(Be(0, 1)).Concat(new byte[] { 0x02, 0x33 }).ToArray()));
+        var body = new List<byte>();
+        var table = new List<byte>(Be(tags.Count));
+        int at = 128 + 4 + 12 * tags.Count;
+        foreach (var (sig, data) in tags)
+        {
+            table.AddRange(A(sig));
+            table.AddRange(Be(at + body.Count, data.Length));
+            body.AddRange(data);
+            while (body.Count % 4 != 0) body.Add(0);
+        }
+        var head = new byte[128];
+        Be(at + body.Count).CopyTo(head, 0);
+        Be(0x02100000).CopyTo(head, 8);
+        A("mntrRGB XYZ ").CopyTo(head, 12);
+        new byte[] { 0x07, 0xEA, 0, 12, 0, 22 }.CopyTo(head, 24); // a date
+        A("acspMSFT").CopyTo(head, 36);
+        Be(Fx(0.9642), Fx(1), Fx(0.8249)).CopyTo(head, 68);
+        return head.Concat(table).Concat(body).ToArray();
+    }
+
+    private static string SavedPhotos(string dir)
+    {
+        if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        string own = Path.Combine(dir, "LinearFrame"), album = Path.Combine(dir, "album");
+        Directory.CreateDirectory(own);
+        Directory.CreateDirectory(album);
+        static BitmapSource Plain(byte r, byte g, byte b, int w = 64, int h = 48)
+        {
+            var pb = new PixelBuffer(w, h);
+            for (int i = 0; i < pb.Data.Length; i += 4) (pb.Data[i], pb.Data[i + 1], pb.Data[i + 2], pb.Data[i + 3]) = (b, g, r, 255);
+            return pb.ToBitmap();
+        }
+        static (int R, int G, int B) Pixel(BitmapSource b)
+        {
+            var px = PixelBuffer.FromBitmap(b).Data;
+            int i = (b.PixelHeight / 2 * b.PixelWidth + b.PixelWidth / 2) * 4;
+            return (px[i + 2], px[i + 1], px[i]);
+        }
+        var edited = Plain(200, 30, 30);
+
+        // a phone's photo: when, with what and WHERE it was taken, a small preview of itself inside, held upright, wide colours
+        string photo = Path.Combine(album, "IMG_0001.jpg");
+        var md = new BitmapMetadata("jpg");
+        md.SetQuery("/app1/ifd/{ushort=274}", (ushort)6);
+        md.SetQuery("/app1/ifd/{ushort=271}", "Phone maker");
+        md.SetQuery("/app1/ifd/exif/{ushort=36867}", "2026:05:03 12:34:56");
+        md.SetQuery("/app1/ifd/gps/{ushort=1}", "N");
+        md.SetQuery("/app1/ifd/gps/{ushort=29}", "2026:05:03");
+        string icc = Path.Combine(dir, "wide.icc");
+        File.WriteAllBytes(icc, WideProfile());
+        var enc = new JpegBitmapEncoder { QualityLevel = 100 };
+        enc.Frames.Add(BitmapFrame.Create(new FormatConvertedBitmap(Plain(60, 200, 60), PixelFormats.Bgr24, null, 0), Plain(1, 2, 3, 16, 12), md,
+            new System.Collections.ObjectModel.ReadOnlyCollection<ColorContext>(new[] { new ColorContext(new Uri(icc)) })));
+        using (var fs = File.Create(photo)) enc.Save(fs);
+        var taken = new DateTime(2026, 5, 3, 12, 34, 56);
+        File.SetCreationTime(photo, taken);
+        var info = ImageIO.Probe(photo)!;
+        var opened = Pixel(ImageIO.LoadFull(photo)!);
+        var shown = Pixel(ImageIO.Decode(photo, info, 0));
+        if (opened != shown) throw new Exception($"the editor opens the photo in other colours ({opened}) than the viewer shows it in ({shown})");
+        if (shown is { R: > 40, G: < 204 }) throw new Exception($"the wide colours were not worked out: {shown} for (60, 200, 60)");
+        if (ImageIO.LoadFull(photo) is not { PixelWidth: 48, PixelHeight: 64 }) throw new Exception("the photo was not stood upright");
+
+        string saved = ImageIO.SaveEdited(edited, photo, own);
+        if (saved != photo || Directory.GetFiles(album).Length != 1) throw new Exception("the photo was not replaced: " + string.Join(", ", Directory.GetFiles(album)));
+        var after = ImageIO.Probe(photo)!;
+        if (after.Orientation != 1 || after.Width != 64) throw new Exception($"the edited photo would be turned again (orientation {after.Orientation})");
+        using (var fs = File.OpenRead(photo))
+        {
+            var f = BitmapDecoder.Create(fs, BitmapCreateOptions.None, BitmapCacheOption.OnLoad).Frames[0];
+            var m = (BitmapMetadata)f.Metadata;
+            if (m.GetQuery("/app1/ifd/exif/{ushort=36867}") as string != "2026:05:03 12:34:56" || m.GetQuery("/app1/ifd/{ushort=271}") as string != "Phone maker") throw new Exception("the date of the photo is gone");
+            if (m.GetQuery("/app1/ifd/gps") != null) throw new Exception("the place it was taken is still in the edited photo");
+            if (m.GetQuery("/app1/thumb") != null || f.Thumbnail != null) throw new Exception("the preview inside still shows the picture before the edit");
+        }
+        if (Math.Abs((File.GetCreationTime(photo) - taken).TotalMinutes) > 1) throw new Exception("the file lost its date");
+        int inBin = EmptyFromBin(dir);
+
+        // formats that can't be written: the original stays byte for byte, the edited one goes beside it
+        string heic = Path.Combine(album, "IMG_0002.heic"), bmp = Path.Combine(album, "drawing.bmp");
+        File.Copy(photo, heic); // (Windows goes by what is inside)
+        var be = new BmpBitmapEncoder();
+        be.Frames.Add(BitmapFrame.Create(Plain(9, 9, 9)));
+        using (var fs = File.Create(bmp)) be.Save(fs);
+        byte[] h0 = File.ReadAllBytes(heic), b0 = File.ReadAllBytes(bmp);
+        string h1 = ImageIO.SaveEdited(edited, heic, own), h2 = ImageIO.SaveEdited(edited, heic, own), b1 = ImageIO.SaveEdited(edited, bmp, own);
+        if (Path.GetFileName(h1) != "IMG_0002.jpg" || Path.GetFileName(h2) != "IMG_0002 (2).jpg" || Path.GetFileName(b1) != "drawing.png") throw new Exception($"saved as {h1}, {h2}, {b1}");
+        if (!File.ReadAllBytes(heic).SequenceEqual(h0) || !File.ReadAllBytes(bmp).SequenceEqual(b0)) throw new Exception("the original was changed");
+
+        // a screenshot of ours is simply replaced, pixel for pixel
+        string shot = Path.Combine(own, "shot.png");
+        File.WriteAllBytes(shot, ImageIO.EncodePng(Plain(5, 6, 7)));
+        if (ImageIO.LoadFull(shot) is not { } s0 || Pixel(s0) != (5, 6, 7)) throw new Exception("a screenshot does not open with its own colours");
+        if (ImageIO.SaveEdited(edited, shot, own + "\\") != shot || Pixel(ImageIO.LoadFull(shot)!) != (200, 30, 30)) throw new Exception("the screenshot was not replaced");
+        if (EmptyFromBin(dir) != 0) throw new Exception("a screenshot went to the Recycle Bin");
+        if (Directory.GetFiles(dir, "*.tmp", SearchOption.AllDirectories).Length > 0) throw new Exception("a temporary file was left behind");
+        return $"JPEG replaced (original in the Recycle Bin: {inBin}), date kept, place and old preview gone, wide colours {opened} as in the viewer; HEIC and BMP untouched, edited beside them";
+    }
+
+    /// <summary>Takes this test's own files out of the Recycle Bin again. How many there were.</summary>
+    private static int EmptyFromBin(string dir)
+    {
+        int n = 0;
+        try
+        {
+            string bin = Path.Combine(Path.GetPathRoot(Path.GetFullPath(dir))!, "$Recycle.Bin", System.Security.Principal.WindowsIdentity.GetCurrent().User!.Value);
+            foreach (var note in Directory.EnumerateFiles(bin, "$I*"))
+            {
+                // ("$I123.jpg" says where "$R123.jpg" came from)
+                if (!Encoding.Unicode.GetString(File.ReadAllBytes(note)).Contains(Path.GetFullPath(dir) + "\\", StringComparison.OrdinalIgnoreCase)) continue;
+                File.Delete(Path.Combine(bin, "$R" + Path.GetFileName(note)[2..]));
+                File.Delete(note);
+                n++;
+            }
+        }
+        catch (Exception ex) { Log.Warn("Recycle Bin: " + ex.Message); }
+        return n;
     }
 
     private static string PictureChecks(string dir)
@@ -1672,11 +2262,26 @@ internal static class SelfTest
             Pump(TimeSpan.FromSeconds(6), () => v.View.HasPicture && v.View.ActualWidth > 0);
             long shown = sw.ElapsedMilliseconds;
             if (!v.View.HasPicture) throw new Exception("nothing shown");
-            Pump(TimeSpan.FromMilliseconds(300), () => false);
+            Pump(TimeSpan.FromSeconds(1), () => false);
             double fit = v.View.FitZoom;
             if (!v.View.IsFit || fit >= 1 || Math.Abs(v.View.Zoom - fit) > 1e-6) throw new Exception($"not fitted: zoom {v.View.Zoom:0.###}, fit {fit:0.###}");
             int previewW = v.View.BitmapWidth;
             if (previewW >= 4000) throw new Exception("the full picture was decoded although it isn't needed yet");
+
+            // an upright photo in the same window: first just the pixels that are seen (never fewer), then the copy as big as
+            // the screen - and nothing else in between
+            var tall = MakeJpeg(Path.Combine(dir, "tall.jpg"), 3000, 4000, 1);
+            v.Open(tall);
+            Pump(TimeSpan.FromSeconds(6), () => v.View.PictureWidth == 3000);
+            int seenW = v.View.BitmapWidth;
+            double tallFit = v.View.FitZoom;
+            if (seenW < 3000 * tallFit * 0.99 || seenW > 3000 * tallFit * 1.6) throw new Exception($"first copy {seenW} px wide, {3000 * tallFit:0} are seen");
+            Pump(TimeSpan.FromSeconds(6), () => v.View.BitmapWidth != seenW);
+            int thenW = v.View.BitmapWidth;
+            if (thenW < seenW * 1.2 || thenW > 3000) throw new Exception($"after the first copy ({seenW} px) came one of {thenW} px");
+            v.Open(photo);
+            Pump(TimeSpan.FromSeconds(6), () => v.View.PictureWidth == 4000);
+            Pump(TimeSpan.FromSeconds(1), () => false);
 
             v.View.ToggleZoom(); // → actual pixels
             Pump(TimeSpan.FromSeconds(6), () => v.View.BitmapWidth == 4000 && Math.Abs(v.View.Zoom - 1) < 1e-6);
@@ -1686,18 +2291,25 @@ internal static class SelfTest
             Pump(TimeSpan.FromMilliseconds(500), () => false);
             if (!v.View.IsFit) throw new Exception("did not return to the whole picture");
 
-            // the folder in Explorer's order: "photo 1", "photo 2", "photo 10"
-            Pump(TimeSpan.FromSeconds(2), () => false);
+            // the folder in Explorer's order: "photo 1", "photo 2", "photo 10"; both neighbours are ready by now
+            Pump(TimeSpan.FromSeconds(4), () => v.TestAhead == 2);
+            if (v.TestAhead != 2) throw new Exception($"{v.TestAhead} of the 2 neighbours ready");
             v.Step(1);
-            Pump(TimeSpan.FromSeconds(3), () => v.View.PictureWidth == 300);
+            if (v.View.PictureWidth != 300) throw new Exception("the next picture was ready and still did not show at once");
             string next = Path.GetFileName(v.CurrentPath!);
+            // back twice; the first of them has been saved again meanwhile (another picture): the old copy must not show
+            Pump(TimeSpan.FromSeconds(4), () => v.TestAhead == 1);
+            File.Delete(photo);
+            MakeJpeg(photo, 3600, 2600, 1);
             v.Step(-1);
+            Pump(TimeSpan.FromSeconds(4), () => v.View.PictureWidth == 3600);
+            if (v.View.PictureWidth != 3600) throw new Exception($"a picture changed on disk shows as it was before ({v.View.PictureWidth} px)");
             v.Step(-1);
             Pump(TimeSpan.FromSeconds(3), () => v.View.PictureHeight == 300);
             string first = Path.GetFileName(v.CurrentPath!);
             if (next != "photo 10.jpg" || first != "photo 1.jpg") throw new Exception($"order: next {next}, first {first}");
             if (v.View.PictureWidth != 200 || v.View.PictureHeight != 300) throw new Exception($"rotated photo shown {v.View.PictureWidth}x{v.View.PictureHeight}");
-            return $"shown after {shown} ms from a {previewW}-px copy (fit {fit * 100:0}%), 100% loaded all 4000 px; → photo 10, ← ← photo 1 (turned upright)";
+            return $"shown after {shown} ms from a {previewW}-px copy (fit {fit * 100:0}%), 100% loaded all 4000 px; an upright photo first as {seenW}, then {thenW} px; → photo 10 at once, ← ← photo 1 (turned upright)";
         }
         finally { v.Close(); }
     }
@@ -1932,6 +2544,67 @@ internal static class SelfTest
             if (folded.Length != 7 || Math.Abs(folded.Max() - w.Max()) > 1e-6) throw new Exception("fold");
             return $"max {w.Max():0.00}";
         });
+
+        Check("ffmpeg: one is kept waiting, so the others start at once - and it goes when it is told to", () =>
+        {
+            static double StartMs(Func<Process?> start)
+            {
+                var sw = Stopwatch.StartNew();
+                using var p = start() ?? throw new Exception("ffmpeg did not start");
+                double ms = sw.Elapsed.TotalMilliseconds;
+                p.StandardOutput.ReadToEnd();
+                p.WaitForExit();
+                if (p.ExitCode != 0) throw new Exception($"ffmpeg ended with {p.ExitCode}");
+                return ms;
+            }
+            static ProcessStartInfo Say() => new(Ffmpeg.Exe!, "-hide_banner -version") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+            Ffmpeg.EndStandby();
+            var alone = Enumerable.Range(0, 5).Select(_ => StartMs(() => Process.Start(Say()))).Order().ToList();
+            if (!Ffmpeg.Standby() || Ffmpeg.StandbyId == 0) throw new Exception("none is waiting");
+            int id = Ffmpeg.StandbyId;
+            var helped = Enumerable.Range(0, 11).Select(_ => StartMs(() => Ffmpeg.Launch(Say()))).Order().ToList();
+            if (Ffmpeg.StandbyId != id) throw new Exception("the waiting one was replaced");
+            Pump(TimeSpan.FromSeconds(4), () => false); // (its pages are handed back after 3 s)
+            using var waiting = Process.GetProcessById(id);
+            double mb = waiting.WorkingSet64 / 1048576.0, cpu = waiting.TotalProcessorTime.TotalMilliseconds;
+            Pump(TimeSpan.FromSeconds(1), () => false);
+            waiting.Refresh();
+            if (waiting.HasExited || waiting.TotalProcessorTime.TotalMilliseconds > cpu + 1) throw new Exception("the waiting one is busy or gone");
+            var sw = Stopwatch.StartNew();
+            Ffmpeg.EndStandby();
+            if (Ffmpeg.StandbyId != 0 || !waiting.WaitForExit(2000)) throw new Exception("the waiting one did not go");
+            if (helped[5] > alone[2] * 1.5 + 30) throw new Exception($"no help: {alone[2]:0} ms alone, {helped[5]:0} ms with one waiting");
+            return $"started in {alone[0]:0} ms (middle {alone[2]:0}) alone, {helped[0]:0} ms (middle {helped[5]:0}) with one waiting; it takes {mb:0.0} MB and was gone {sw.ElapsedMilliseconds} ms after it was told";
+        });
+        Check("temporary files: only LinearFrame's own old ones go", () =>
+        {
+            string root = Path.Combine(dir, "temp"), clips = Path.Combine(root, "clipboard");
+            if (Directory.Exists(root)) Directory.Delete(root, true);
+            Directory.CreateDirectory(clips);
+            void Put(string name, double days)
+            {
+                var path = Path.Combine(root, name);
+                if (name.EndsWith('/'))
+                {
+                    Directory.CreateDirectory(path);
+                    File.WriteAllText(Path.Combine(path, "graph.txt"), "x");
+                    Directory.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-days));
+                }
+                else
+                {
+                    File.WriteAllText(path, "x");
+                    File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-days));
+                }
+            }
+            foreach (var (name, days) in new[] { ("banner-1.wav", 20.0), ("banner-2.wav", 3), ("frame-1.png", 2), ("frame-2.png", 0.1), ("export-old/", 5), ("export-new/", 0.1), ("clipboard/a.png", 3), ("clipboard/b.png", 1), ("mine.txt", 900), ("mine/", 900) }) Put(name, days);
+            int gone = TempFiles.Tidy(root);
+            var left = Directory.EnumerateFileSystemEntries(root).Concat(Directory.EnumerateFiles(clips)).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
+            string want = "b.png banner-2.wav clipboard export-new frame-2.png mine mine.txt";
+            if (gone != 4 || string.Join(' ', left) != want) throw new Exception($"{gone} removed, left: {string.Join(' ', left)}");
+            return $"4 old ones removed, left: {want}";
+        });
+        Check("song covers: read from the file itself, the one FFmpeg shows; damaged tags do no harm", () => SongCovers(dir, mp3));
+        Check("film strip: keyframes at once, exact pictures where a keyframe is too far away", () => FilmStrip(dir));
 
         Check("waveform: a voice without bass, its channels out of phase, a full-scale song - none flat (nor one click everything)", () =>
         {
@@ -2536,6 +3209,64 @@ internal static class SelfTest
                    $"9:16 → {p.Width}x{p.Height}, 16:9 → {l.Width}x{l.Height} on Full HD";
         });
 
+        Check("windows: the next file opens where the last window was put - same corner, same distance, whatever its size", () =>
+        {
+            var screens = new (Native.RECT Area, double Scale)[]
+            {
+                (new(0, 0, 1920, 1032), 1), (new(1920, -540, 5760, 1572), 1.5), (new(-2560, 0, 0, 1392), 1.25),
+            };
+            int n = 0;
+            foreach (var (area, scale) in screens)
+            {
+                WindowSpot At(int x, int y, int w, int h) => new()
+                {
+                    X = area.Left + x, Y = area.Top + y, Width = w, Height = h,
+                    AreaX = area.Left, AreaY = area.Top, AreaWidth = area.Width, AreaHeight = area.Height, Scale = scale,
+                };
+                int W = area.Width, H = area.Height, w0 = (int)(640 * scale), h0 = (int)(360 * scale), gap = (int)(14 * scale);
+                foreach (var (w, h) in new[] { (w0, h0), ((int)(680 * scale), (int)(500 * scale)), ((int)(420 * scale), (int)(560 * scale)), (W * 2 / 3, H * 3 / 4) })
+                {
+                    n++;
+                    void Same(string what, int got, int want) { if (Math.Abs(got - want) > 1) throw new Exception($"{what}, {w}x{h} on {W}x{H}: {got} instead of {want}"); }
+                    var lr = At(W - w0 - gap, H - h0 - gap, w0, h0).Place(w, h, area, scale);
+                    Same("bottom right corner, from the right", area.Right - lr.Right, gap);
+                    Same("bottom right corner, from the bottom", area.Bottom - lr.Bottom, gap);
+                    var ul = At(0, gap, w0, h0).Place(w, h, area, scale);
+                    Same("top left corner, from the left", ul.Left - area.Left, 0);
+                    Same("top left corner, from the top", ul.Top - area.Top, gap);
+                    var mid = At((W - w0) / 2, (H - h0) / 2, w0, h0).Place(w, h, area, scale);
+                    Same("middle, across", mid.Left - area.Left, (W - w) / 2);
+                    Same("middle, down", mid.Top - area.Top, (H - h) / 2);
+                    // half out of the screen, or filling all of its height: the next window is whole and on the screen
+                    var off = At(W - w0 / 2, -h0 / 3, w0, h0).Place(w, h, area, scale);
+                    Same("half out on the right", off.Right, area.Right);
+                    Same("half out at the top", off.Top, area.Top);
+                    var tall = At(W / 2, 0, W - W / 2, H).Place(w, h, area, scale);
+                    Same("snapped to the right half, across", tall.Right, area.Right);
+                    if (h != H) Same("snapped to the right half, down", tall.Top - area.Top, (H - h) / 2);
+                }
+                // the same window comes back to the very same pixel, wherever it was
+                foreach (var (x, y) in new[] { (3, 5), (W / 3, H / 5), (W - w0 - 1, H / 2 - 40), (W / 2, H - h0) })
+                {
+                    var r = At(x, y, w0, h0).Place(w0, h0, area, scale);
+                    if (r.Left - area.Left != Math.Min(x, W - w0) || r.Top - area.Top != Math.Min(y, H - h0)) throw new Exception($"the same window at {x},{y} came back at {r.Left - area.Left},{r.Top - area.Top}");
+                }
+            }
+            // the screen it was on has another resolution now: the same corner of it
+            var old = new WindowSpot { X = 1920 - 640 - 20, Y = 1032 - 360 - 20, Width = 640, Height = 360, AreaWidth = 1920, AreaHeight = 1032, Scale = 1 };
+            var big = old.Place(960, 540, new Native.RECT(0, 0, 3840, 2088), 1.5);
+            if (3840 - big.Right != 30 || 2088 - big.Bottom != 30) throw new Exception($"on a bigger screen: {big}");
+            // a film's window you made small: the next film's picture is as big, in its own shape, without bars
+            foreach (var (vw, vh) in new[] { (1920, 1080), (1080, 1920), (640, 480), (3840, 1600) })
+            {
+                double side = Math.Sqrt(800 * 450);
+                var (fw, fh) = PlayerLayout.WindowFor(vw, vh, 1920, 1032, 1, 420, 250, side);
+                if (PlayerLayout.Fitted(vw, vh, fw, fh) != (fw, fh)) throw new Exception($"{vw}x{vh} in {fw}x{fh} has bars");
+                if (fw > 420 && fh > 250 && Math.Abs(Math.Sqrt((double)fw * fh) / side - 1) > 0.02) throw new Exception($"{vw}x{vh} got {fw}x{fh}, not as big as 800x450");
+            }
+            return $"{n} windows on {screens.Length} screens";
+        });
+
         Check("player: the top shade has the window's round corners, the window buttons sit on the title's line", () =>
         {
             var ov = new PlayerOverlay(null!);
@@ -2654,6 +3385,8 @@ internal static class SelfTest
 
         Check("editor live: under the video, cut + caption + banner + 9:16, the freeze plays on time", () => EditorLive(dir, mp4, banner));
         Check("layers live: in the editor a layer shares the picture and the player shows it - zoomed, mirrored, with a picture, while playing", () => LayersLive(dir, banner));
+        Check("editor live: the next film in the same window starts from nothing, a plain click changes nothing", () => EditorAgain(mp4, portrait));
+        Check("editor live: quitting asks about unsaved work, saving can be stopped and leaves no file behind", () => EditorLeaving(dir, mp4));
         // developer measurement: how long a change of a layer takes to reach the screen on a given file (LF_LAYER_TIMING=file)
         if (Environment.GetEnvironmentVariable("LF_LAYER_TIMING") is { Length: > 0 } timed && File.Exists(timed))
             Check("layers timing: a dragged layer on a real file", () => LayersTiming(timed));
@@ -2776,6 +3509,7 @@ internal static class SelfTest
             // and hands back to the player when the hand lets go
             Pump(TimeSpan.FromSeconds(4), () => ed.TestStillReady);
             if (!ed.TestStillReady) throw new Exception("the frame for drawing a dragged layer was never fetched");
+            Pump(TimeSpan.FromSeconds(3), () => !ed.TestStillShown); // (the player may still be catching up with the last pan)
             if (ed.TestStillShown) throw new Exception("the editor draws the layers itself while nothing is dragged");
             double restX = layer.CX, restY = layer.CY;
             ed.TestDrag(layer, restX + 0.4, restY, final: false);
@@ -3592,6 +4326,149 @@ internal static class SelfTest
         finally { MpvNative.mpv_terminate_destroy(ctx); }
     }
 
+    private static string EditorLeaving(string dir, string film)
+    {
+        var s = App.Instance!.Settings;
+        bool wasMuted = s.PlayerMuted;
+        s.PlayerMuted = true;
+        string own = Path.Combine(dir, "leaving");
+        if (Directory.Exists(own)) Directory.Delete(own, true);
+        Directory.CreateDirectory(own);
+        string source = Path.Combine(own, "film.mp4");
+        // long enough for a save that can be stopped half-way
+        RunFfmpeg($"-y -stream_loop 11 -i \"{film}\" -c copy \"{source}\"");
+        var asked = new List<string>();
+        bool answer = false;
+        AlertWindow.TestAnswer = title => { asked.Add(title); return answer; };
+        var pw = new PlayerWindow();
+        try
+        {
+            var ed = pw.Editor;
+            pw.OpenFile(source, edit: true);
+            Pump(TimeSpan.FromSeconds(15), () => ed.IsActive && ed.ActualHeight > 50);
+            if (!ed.IsActive) throw new Exception("the editor did not open");
+            Pump(TimeSpan.FromMilliseconds(500), () => false);
+            ed.TestAddText("Test");
+            ed.TestDone();
+            ed.TestFormat(CanvasFormat.Vertical);
+            ed.TestDone();
+
+            // quitting LinearFrame (or an update being installed): "no, keep it" keeps it
+            if (App.Instance.CloseWork()) throw new Exception("unsaved work was closed although the answer was no");
+            if (!pw.IsVisible || !ed.IsActive || ed.TestUndoSteps == 0) throw new Exception("the edit is gone");
+            if (asked.Count != 1 || asked[0] != L.T("Edit.Discard")) throw new Exception("asked: " + string.Join(" / ", asked));
+
+            // closing the window while the film is being written: "no" lets it go on, "yes" stops it - the edit stays open
+            var saving = ed.TestSave();
+            Pump(TimeSpan.FromSeconds(10), () => Directory.GetFiles(own).Length > 1 || saving.IsCompleted);
+            if (saving.IsCompleted) throw new Exception("the film was saved too quickly for this check");
+            asked.Clear();
+            pw.Close();
+            if (!pw.IsVisible || !ed.TestSaving || asked.Count != 1 || asked[0] != L.T("Edit.StopSave")) throw new Exception($"closing while saving: asked {string.Join(" / ", asked)}, still saving {ed.TestSaving}");
+            Pump(TimeSpan.FromMilliseconds(200), () => false);
+            if (!ed.TestSaving) throw new Exception("the save ended although the answer was no");
+            answer = true;
+            var clock = Stopwatch.StartNew();
+            pw.Close();
+            Pump(TimeSpan.FromSeconds(8), () => saving.IsCompleted && Directory.GetFiles(own).Length == 1);
+            long stopped = clock.ElapsedMilliseconds;
+            if (!saving.IsCompleted || ed.TestSaving) throw new Exception("the save was not stopped");
+            if (Directory.GetFiles(own).Length != 1) throw new Exception("left behind: " + string.Join(", ", Directory.GetFiles(own).Select(Path.GetFileName)));
+            if (!pw.IsVisible || !ed.IsActive || ed.TestUndoSteps == 0) throw new Exception("stopping the save closed the edit");
+
+            // and once more to the end, to be sure that a stopped save leaves everything working
+            string? finished = null;
+            ed.Finished += (file, _) => finished = file;
+            asked.Clear();
+            var again = ed.TestSave();
+            Pump(TimeSpan.FromSeconds(100), () => again.IsCompleted);
+            if (!again.IsCompleted || finished == null || !File.Exists(finished)) throw new Exception("the second save did not finish");
+            double length = ProbeDuration(finished);
+            if (Math.Abs(length - 120) > 1) throw new Exception($"the saved film is {length:0.0} s long");
+            Pump(TimeSpan.FromMilliseconds(500), () => false);
+            if (!App.Instance.CloseWork()) throw new Exception("nothing unsaved and still not closed");
+            return $"asked before throwing an edit away; a save stopped after {stopped} ms without a trace, the next one went through ({length:0} s of film)";
+        }
+        finally
+        {
+            AlertWindow.TestAnswer = _ => true;
+            if (pw.IsVisible) { if (pw.Editor.IsActive) pw.Editor.TestDiscard(); pw.Close(); }
+            AlertWindow.TestAnswer = null;
+            s.PlayerMuted = wasMuted;
+            s.Save();
+        }
+    }
+
+    private static string EditorAgain(string first, string second)
+    {
+        var s = App.Instance!.Settings;
+        bool wasMuted = s.PlayerMuted;
+        s.PlayerMuted = true;
+        var pw = new PlayerWindow();
+        try
+        {
+            var ed = pw.Editor;
+            var clock = Stopwatch.StartNew();
+            pw.OpenFile(first, edit: true);
+            Pump(TimeSpan.FromSeconds(15), () => ed.IsActive && ed.ActualHeight > 50 && ed.Timeline.HasThumbnails(ed.Project.Clips[0]) && ed.TestKeyframes != null);
+            if (!ed.IsActive) throw new Exception("the editor did not open");
+            var old = ed.Project.Clips[0];
+            var keys = ed.TestKeyframes ?? throw new Exception("no keyframes read");
+            if (!ed.Timeline.HasThumbnails(old)) throw new Exception("no film strip");
+            long strip = clock.ElapsedMilliseconds;
+
+            // a caption: pressed and let go with a hand that trembles, then really moved
+            ed.TestAddText("Test");
+            ed.TestDone();
+            Pump(TimeSpan.FromMilliseconds(400), () => false);
+            var canvas = ed.TestCanvas ?? throw new Exception("no layer over the picture");
+            var text = ed.Project.Overlays.OfType<TextOverlay>().Single();
+            var area = canvas.Canvas;
+            var at = new Point(area.X + text.X * area.Width, area.Y + text.Y * area.Height);
+            int steps = ed.TestUndoSteps;
+            double x0 = text.X, y0 = text.Y;
+            if (!canvas.PressAt(at)) throw new Exception("the caption does not take the mouse");
+            canvas.MoveTo(new Point(at.X + 1, at.Y + 1));
+            canvas.Release();
+            if (ed.TestUndoSteps != steps || text.X != x0 || text.Y != y0) throw new Exception("a click on a caption counts as a change");
+            if (!canvas.PressAt(at)) throw new Exception("the caption does not take the mouse again");
+            canvas.MoveTo(new Point(at.X, at.Y + 30));
+            canvas.MoveTo(new Point(at.X, at.Y + 45));
+            canvas.Release();
+            canvas.Release(); // (the mouse is lost a moment after the button came up)
+            if (ed.TestUndoSteps != steps + 1 || !(text.Y > y0)) throw new Exception($"one drag, {ed.TestUndoSteps - steps} steps to undo, moved by {text.Y - y0:0.000}");
+            while (ed.TestUndoSteps > 0) ed.TestUndo();
+
+            // another film in the same window
+            ed.TestDiscard();
+            Pump(TimeSpan.FromSeconds(3), () => !ed.IsActive);
+            bool clean = false, seen = false;
+            pw.OpenFile(second, edit: true);
+            Pump(TimeSpan.FromSeconds(15), () =>
+            {
+                if (!seen && ed.IsActive && ed.Project.Clips[0].Path == second)
+                {
+                    seen = true;
+                    clean = !ed.Timeline.HasThumbnails(old) && !ReferenceEquals(ed.TestKeyframes, keys);
+                }
+                return seen && ed.Timeline.HasThumbnails(ed.Project.Clips[0]) && ed.TestKeyframes != null;
+            });
+            if (!seen) throw new Exception("the second film did not open in the editor");
+            if (!clean) throw new Exception("the first film's pictures or keyframes were still there");
+            if (ed.Timeline.HasThumbnails(old) || ReferenceEquals(ed.TestKeyframes, keys)) throw new Exception("the first film's pictures came back");
+            ed.TestDiscard();
+            Pump(TimeSpan.FromSeconds(3), () => !ed.IsActive);
+            return $"editor, film strip and keyframes there after {strip} ms; a click is no change, a drag one step; the second film begins with nothing of the first";
+        }
+        finally
+        {
+            if (pw.Editor.IsActive) pw.Editor.TestDiscard();
+            pw.Close();
+            s.PlayerMuted = wasMuted;
+            s.Save();
+        }
+    }
+
     private static string EditorLive(string dir, string mp4, string banner)
     {
         var s = App.Instance!.Settings;
@@ -3686,6 +4563,112 @@ internal static class SelfTest
             s.BannerPath = oldBanner;
             s.Save();
         }
+    }
+
+    private static string SongCovers(string dir, string mp3)
+    {
+        string front = Path.Combine(dir, "front.jpg"), back = Path.Combine(dir, "back.png");
+        RunFfmpeg($"-y -f lavfi -i \"color=c=0x2060C0:s=900x900,format=yuvj444p\" -frames:v 1 -q:v 2 \"{front}\"");
+        RunFfmpeg($"-y -f lavfi -i \"color=c=0xD04020:s=500x500\" -frames:v 1 \"{back}\"");
+        const string art = "-map 0:a -map 1:v -c copy -metadata:s:v title=\"Ok\u0142adka\" -metadata:s:v comment=\"Cover (front)\"";
+        var made = new List<(string File, string Args)>
+        {
+            ("cover-23.mp3", $"-y -i \"{mp3}\" -i \"{front}\" {art} -id3v2_version 3 -metadata title=\"Za\u017c\u00f3\u0142\u0107\""),
+            ("cover-24.mp3", $"-y -i \"{mp3}\" -i \"{front}\" {art} -id3v2_version 4"),
+            // the back cover first in the file, the front one after it
+            ("cover-two.mp3", $"-y -i \"{mp3}\" -i \"{back}\" -i \"{front}\" -map 0:a -map 1:v -map 2:v -c copy -metadata:s:v:0 comment=\"Cover (back)\" -metadata:s:v:1 comment=\"Cover (front)\" -id3v2_version 3"),
+            ("cover.m4a", $"-y -i \"{mp3}\" -i \"{front}\" -map 0:a -map 1:v -c:a aac -c:v copy -disposition:v attached_pic"),
+            ("cover.flac", $"-y -i \"{mp3}\" -i \"{front}\" -map 0:a -map 1:v -c:a flac -c:v copy -disposition:v attached_pic"),
+        };
+        string bareMp3 = Path.Combine(dir, "bare.mp3"), bareM4a = Path.Combine(dir, "bare.m4a"), bareFlac = Path.Combine(dir, "bare.flac");
+        foreach (var (file, args) in made) RunFfmpeg($"{args} \"{Path.Combine(dir, file)}\"");
+        RunFfmpeg($"-y -i \"{mp3}\" -vn -metadata title=x \"{bareM4a}\"");
+        RunFfmpeg($"-y -i \"{mp3}\" -vn -metadata title=x \"{bareFlac}\"");
+        RunFfmpeg($"-y -i \"{mp3}\" -vn -c copy -metadata title=x \"{bareMp3}\"");
+        var times = new List<double>();
+        foreach (var (file, _) in made)
+        {
+            var sw = Stopwatch.StartNew();
+            var (cover, sure) = SongCover.Read(Path.Combine(dir, file), 600);
+            times.Add(sw.Elapsed.TotalMilliseconds);
+            if (cover == null || !sure) throw new Exception($"{file}: no cover (sure: {sure})");
+            if (cover.PixelWidth != 600 || cover.PixelHeight != 600 || !cover.IsFrozen) throw new Exception($"{file}: {cover.PixelWidth}x{cover.PixelHeight}");
+            var c = PixelBuffer.FromBitmap(cover).GetPixel(300, 300);
+            if (Math.Abs(c.R - 0x20) > 8 || Math.Abs(c.G - 0x60) > 8 || Math.Abs(c.B - 0xC0) > 8) throw new Exception($"{file}: colour {c}, not the front cover's");
+        }
+        foreach (var bare in new[] { bareMp3, bareM4a, bareFlac })
+        {
+            var (cover, sure) = SongCover.Read(bare, 600);
+            if (cover != null || !sure) throw new Exception($"{Path.GetFileName(bare)} has no cover: got {(cover == null ? "none" : "one")}, sure {sure}");
+        }
+        // unusual or damaged: FFmpeg's turn, or nothing - never an error, never a wait
+        var rnd = new Random(11);
+        var clock = Stopwatch.StartNew();
+        int still = 0, rounds = 0;
+        string hurt = Path.Combine(dir, "hurt");
+        foreach (var (file, _) in made)
+        {
+            var whole = File.ReadAllBytes(Path.Combine(dir, file));
+            string copy = hurt + Path.GetExtension(file);
+            int reach = Math.Min(whole.Length, 4096), tail = Math.Max(0, whole.Length - 30000);
+            for (int i = 0; i < 60; i++, rounds++)
+            {
+                var b = (byte[])whole.Clone();
+                for (int k = rnd.Next(1, 12); k > 0; k--) b[file.EndsWith(".m4a") && k % 2 == 0 ? rnd.Next(tail, b.Length) : rnd.Next(reach)] = (byte)rnd.Next(256);
+                if (i % 5 == 0) Array.Resize(ref b, rnd.Next(1, b.Length));
+                File.WriteAllBytes(copy, b);
+                if (SongCover.Read(copy, 600).Cover != null) still++;
+            }
+        }
+        if (clock.Elapsed.TotalSeconds > 60) throw new Exception($"damaged files took {clock.Elapsed.TotalSeconds:0} s");
+        return $"5 covers in {times.Min():0.0}-{times.Max():0.0} ms, none in 3 songs without; {rounds} damaged files, {still} covers still found in them, no error";
+    }
+
+    private static string FilmStrip(string dir)
+    {
+        // the picture gets brighter by the second, so each says when it is from; 24 s with a keyframe every second, every 8 s
+        string often = Path.Combine(dir, "strip-often.mp4"), rarely = Path.Combine(dir, "strip-rarely.mp4"), turned = Path.Combine(dir, "strip-turned.mp4");
+        const string film = "-y -f lavfi -i \"nullsrc=s=640x360:r=30:d=24,format=gray,geq=lum='16+9*T',format=yuv420p\" -c:v libx264 -preset veryfast -bf 2 -sc_threshold 0";
+        RunFfmpeg($"{film} -g 30 \"{often}\"");
+        RunFfmpeg($"{film} -g 240 \"{rarely}\"");
+        RunFfmpeg($"-y -display_rotation 90 -i \"{often}\" -c copy \"{turned}\"");
+        var times = Enumerable.Range(0, 16).Select(i => 24 * (i + 0.5) / 16).ToArray();
+        (double[] At, List<int> Exact, double Ms, string Size) Read(string file)
+        {
+            var at = Enumerable.Repeat(-1.0, times.Length).ToArray();
+            string size = "";
+            var sw = Stopwatch.StartNew();
+            var exact = Ffmpeg.Strip(file, times, 50, 640, (i, bmp) =>
+            {
+                var px = PixelBuffer.FromBitmap(bmp).GetPixel(bmp.PixelWidth / 2, bmp.PixelHeight / 2);
+                lock (at) { at[i] = (px.G - 16) / 9.0; size = $"{bmp.PixelWidth}x{bmp.PixelHeight}"; }
+            }, CancellationToken.None).GetAwaiter().GetResult();
+            return (at, exact, sw.Elapsed.TotalMilliseconds, size);
+        }
+        var a = Read(often);
+        for (int i = 0; i < times.Length; i++)
+            if (a.At[i] > times[i] + 0.4 || a.At[i] < times[i] - 1.4) throw new Exception($"a keyframe every second: picture {i} for {times[i]:0.00} s is from {a.At[i]:0.00} s");
+        if (a.Exact.Count > 0) throw new Exception($"a keyframe every second: {a.Exact.Count} pictures to be made again");
+        var b = Read(rarely);
+        // keyframes at 0, 8 and 16 s: three pictures of their own, the other 13 look like the one before
+        if (b.Exact.Count != 13 || b.Exact.Contains(0)) throw new Exception($"a keyframe every 8 s: to be made again: {string.Join(' ', b.Exact)}");
+        // those thirteen out of one pass per stretch between two keyframes
+        var late = Enumerable.Repeat(-1.0, times.Length).ToArray();
+        foreach (var (first, count) in new[] { (1, 4), (6, 5), (12, 4) })
+            Ffmpeg.Row(rarely, times[first], 1.5, count, 50, (i, bmp) =>
+            {
+                double at = (PixelBuffer.FromBitmap(bmp).GetPixel(bmp.PixelWidth / 2, bmp.PixelHeight / 2).G - 16) / 9.0;
+                lock (late) late[first + i] = at;
+            }, CancellationToken.None).GetAwaiter().GetResult();
+        foreach (int i in new[] { 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15 })
+            if (Math.Abs(late[i] - times[i]) > 0.6) throw new Exception($"exact picture {i} for {times[i]:0.00} s is from {late[i]:0.00} s ({string.Join(' ', late.Select(x => x.ToString("0.0", CultureInfo.InvariantCulture)))})");
+        var turnedPic = Read(turned);
+        var single = Ffmpeg.Frame(turned, 5, 50, CancellationToken.None).GetAwaiter().GetResult() ?? throw new Exception("no frame");
+        if (turnedPic.Size != $"{single.PixelWidth}x{single.PixelHeight}") throw new Exception($"a phone's upright film: {turnedPic.Size}, one frame alone {single.PixelWidth}x{single.PixelHeight}");
+        // a file with no picture at all: everything is left to the exact way, nothing is thrown
+        string sound = Path.Combine(dir, "test.mp3");
+        if (Ffmpeg.Strip(sound, times, 50, 640, (_, _) => throw new Exception("a picture from a song"), CancellationToken.None).GetAwaiter().GetResult().Count != 16) throw new Exception("a song's film strip");
+        return $"16 pictures in {a.Ms:0} ms ({a.Size}, upright {turnedPic.Size}); keyframes 8 s apart: 3 stay, 13 are made exact";
     }
 
     private static void RunFfmpeg(string args)
@@ -3794,6 +4777,95 @@ internal static class SelfTest
         finally { MpvNative.mpv_terminate_destroy(ctx); }
     }
 
+    /// <summary>
+    /// "Songs" and "films" that are really lists of addresses. Behind the addresses listens a small server of our own (on
+    /// this computer only): with the options LinearFrame opens files with, nobody may call it - and mpv's own defaults
+    /// have to call it, or the test would prove nothing.
+    /// </summary>
+    private static string References(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        using var server = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        server.Start();
+        string at = $"http://127.0.0.1:{((System.Net.IPEndPoint)server.LocalEndpoint).Port}";
+        int calls = 0;
+        _ = Task.Run(async () =>
+        {
+            try { while (true) { using var c = await server.AcceptTcpClientAsync(); Interlocked.Increment(ref calls); } }
+            catch { /* stopped */ }
+        });
+        var files = new (string Name, string Text)[]
+        {
+            ("list.mp3", $"#EXTM3U\n#EXTINF:10,Song\n{at}/a.mp3\n"),
+            ("pls.mp3", $"[playlist]\nNumberOfEntries=1\nFile1={at}/b.mp3\n"),
+            ("ref.mp4", $"[Reference]\nRef1={at}/c.mp4\n"),
+            ("shortcut.mp4", $"[InternetShortcut]\nURL={at}/d.mp4\n"),
+            ("edl.mp4", $"# mpv EDL v0\n{at}/e.mp4,0,5\n"),
+            ("hls.mp4", $"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:10,\n{at}/f.ts\n#EXT-X-ENDLIST\n"),
+            ("dash.mp4", "<?xml version=\"1.0\"?>\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:isoff-on-demand:2011\" type=\"static\" mediaPresentationDuration=\"PT10S\">" +
+                         $"<Period><AdaptationSet mimeType=\"video/mp4\"><Representation id=\"1\" bandwidth=\"1000\" width=\"64\" height=\"64\"><BaseURL>{at}/g.mp4</BaseURL><SegmentBase indexRange=\"0-99\"/></Representation></AdaptationSet></Period></MPD>\n"),
+            ("concat.mp3", $"ffconcat version 1.0\noption safe 0\nfile '{at}/h.mp3'\n"),
+            ("sheet.mp3", $"FILE \"{at}/i.mp3\" MP3\n  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n"),
+        };
+        var followed = new List<string>();
+        try
+        {
+            foreach (var (name, text) in files)
+            {
+                string file = Path.Combine(dir, name);
+                File.WriteAllText(file, text);
+                int before = calls;
+                if (OpensHeadless(file, MpvPlayer.OpenOptions(file))) throw new Exception($"{name} was opened as if it were media");
+                if (ClipProbe.ProbeAsync(file) is var probe && Wait(probe, 15) != null) throw new Exception($"{name}: the editor took it for a clip");
+                Thread.Sleep(60);
+                if (calls != before) throw new Exception($"{name}: the address inside was called");
+                OpensHeadless(file, "access-references=yes");
+                Thread.Sleep(60);
+                if (calls != before) followed.Add(name);
+            }
+            // a list that says so by its name still plays as one
+            string list = Path.Combine(dir, "radio.m3u");
+            File.WriteAllText(list, files[0].Text);
+            int asked = calls;
+            OpensHeadless(list, MpvPlayer.OpenOptions(list));
+            Thread.Sleep(60);
+            if (calls == asked) throw new Exception("a real playlist (.m3u) is no longer followed");
+        }
+        finally { server.Stop(); }
+        if (followed.Count < 4) throw new Exception($"mpv's defaults called only {followed.Count} of them ({string.Join(", ", followed)}) - this test proves too little");
+        return $"{files.Length} files, none followed and none taken for media (mpv by itself calls the address in {followed.Count}: {string.Join(", ", followed)}); a .m3u still is";
+    }
+
+    /// <summary>Opens a file in an mpv without picture and sound. True when it loads as media.</summary>
+    private static unsafe bool OpensHeadless(string file, string options)
+    {
+        if (!MpvNative.TryLoad(out var err)) throw new Exception(err);
+        var ctx = MpvNative.mpv_create();
+        try
+        {
+            foreach (var (n, v) in new[] { ("vo", "null"), ("ao", "null"), ("idle", "yes"), ("pause", "yes"), ("load-scripts", "no"), ("ytdl", "no"), ("network-timeout", "3") })
+                fixed (byte* a = Encoding.UTF8.GetBytes(n + "\0")) fixed (byte* b = Encoding.UTF8.GetBytes(v + "\0")) MpvNative.mpv_set_option_string(ctx, a, b);
+            if (MpvNative.mpv_initialize(ctx) < 0) throw new Exception("init failed");
+            var ptrs = new[] { "loadfile", file, "replace", "-1", options }.Select(Marshal.StringToCoTaskMemUTF8).Append(IntPtr.Zero).ToArray();
+            int r;
+            fixed (IntPtr* p = ptrs) r = MpvNative.mpv_command(ctx, p);
+            foreach (var q in ptrs) if (q != IntPtr.Zero) Marshal.FreeCoTaskMem(q);
+            if (r < 0) throw new Exception($"mpv did not take the command ({r}): {options}");
+            var sw = Stopwatch.StartNew();
+            int ended = 0;
+            while (sw.ElapsedMilliseconds < 8000)
+            {
+                var ev = MpvNative.mpv_wait_event(ctx, 0.25);
+                if (ev->EventId == MpvEventId.FileLoaded) return true;
+                // (a list first "ends" itself and goes on with its first entry)
+                if (ev->EventId == MpvEventId.EndFile) { ended++; sw.Restart(); }
+                if (ended > 0 && sw.ElapsedMilliseconds > (ended > 1 ? 50 : 700)) return false;
+            }
+            return false;
+        }
+        finally { MpvNative.mpv_terminate_destroy(ctx); }
+    }
+
     private static unsafe string MpvHeadless(string file)
     {
         if (!MpvNative.TryLoad(out var err)) throw new Exception(err);
@@ -3863,6 +4935,7 @@ internal static class SelfTest
         foreach (var (title, text, action, cancel, icon, danger, dark, bg, file) in new (string, string, string, string?, string, bool, bool, Color, string)[]
                  {
                      (L.T("Edit.Discard"), L.T("Edit.DiscardText"), L.T("Common.Discard"), L.T("Common.Cancel"), "trash", true, true, Color.FromRgb(0x0C, 0x0C, 0x0D), "alert-video.png"),
+                     (L.T("Edit.StopSave"), L.T("Edit.StopSaveText"), L.T("Edit.StopSaveYes"), L.T("Edit.StopSaveNo"), "film", true, true, Color.FromRgb(0x0C, 0x0C, 0x0D), "alert-stop.png"),
                      (L.T("Editor.Unsaved"), L.T("Editor.UnsavedText"), L.T("Common.Discard"), L.T("Common.Cancel"), "trash", true, false, Color.FromRgb(0xAC, 0xAC, 0xAF), "alert-light.png"),
                      (L.T("Editor.Unsaved"), L.T("Editor.UnsavedText"), L.T("Common.Discard"), L.T("Common.Cancel"), "trash", true, true, Color.FromRgb(0x10, 0x10, 0x11), "alert-dark.png"),
                      (L.T("Edit.SaveFailed"), "ffmpeg: Conversion failed (exit code 1)", L.T("Common.Ok"), null, "warning", false, true, Color.FromRgb(0x0C, 0x0C, 0x0D), "alert-message.png"),
@@ -3959,10 +5032,21 @@ internal static class SelfTest
             {
                 var vid = new VideoEditor();
                 vid.TestStatic(proj, sel, format, 6.4);
-                for (int k = 0; k < 16; k++) vid.Timeline.AddThumbnail(0, k * 1.5 + 0.75, still);
-                vid.Timeline.SetWaveform(0, song);
+                for (int k = 0; k < 16; k++) vid.Timeline.AddThumbnail(vid.Project.Clips[0], k * 1.5 + 0.75, still);
+                vid.Timeline.SetWaveform(vid.Project.Clips[0], song);
                 vid.Measure(new Size(960, double.PositiveInfinity));
                 Snap(vid, 960, (int)Math.Ceiling(vid.DesiredSize.Height), file, Brushes.Black);
+            }
+
+            // while the film is being written: how far it is, and a button that stops it
+            {
+                var vid = new VideoEditor();
+                vid.TestStatic(proj, null, false, 6.4);
+                for (int k = 0; k < 16; k++) vid.Timeline.AddThumbnail(vid.Project.Clips[0], k * 1.5 + 0.75, still);
+                vid.Timeline.SetWaveform(vid.Project.Clips[0], song);
+                vid.TestShowSaving(0.4);
+                vid.Measure(new Size(960, double.PositiveInfinity));
+                Snap(vid, 960, (int)Math.Ceiling(vid.DesiredSize.Height), "editor-video-saving.png", Brushes.Black);
             }
 
             // layers: the same video once more (its own bar), and a picture laid on the video
@@ -3979,8 +5063,8 @@ internal static class SelfTest
                 {
                     var vid = new VideoEditor();
                     vid.TestStatic(layered, sel, false, 6.4);
-                    for (int k = 0; k < 16; k++) vid.Timeline.AddThumbnail(0, k * 1.5 + 0.75, still);
-                    vid.Timeline.SetWaveform(0, song);
+                    for (int k = 0; k < 16; k++) vid.Timeline.AddThumbnail(vid.Project.Clips[0], k * 1.5 + 0.75, still);
+                    vid.Timeline.SetWaveform(vid.Project.Clips[0], song);
                     vid.Measure(new Size(960, double.PositiveInfinity));
                     Snap(vid, 960, (int)Math.Ceiling(vid.DesiredSize.Height), file, Brushes.Black);
                 }
@@ -3994,8 +5078,8 @@ internal static class SelfTest
                 trimmed.Changed();
                 var vid = new VideoEditor();
                 vid.TestStatic(trimmed, null, false, 4);
-                for (int k = 0; k < 16; k++) vid.Timeline.AddThumbnail(0, k * 1.5 + 0.75, still);
-                vid.Timeline.SetWaveform(0, song);
+                for (int k = 0; k < 16; k++) vid.Timeline.AddThumbnail(vid.Project.Clips[0], k * 1.5 + 0.75, still);
+                vid.Timeline.SetWaveform(vid.Project.Clips[0], song);
                 vid.Measure(new Size(960, double.PositiveInfinity));
                 Snap(vid, 960, (int)Math.Ceiling(vid.DesiredSize.Height), "editor-video-trimmed.png", Brushes.Black);
             }

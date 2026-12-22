@@ -39,38 +39,97 @@ public static class ImageOps
         return Color.FromRgb((byte)(best.r / best.n), (byte)(best.g / best.n), (byte)(best.b / best.n));
     }
 
-    /// <summary>Average colour of each block - a mosaic that hides the content for good.</summary>
-    public static PixelBuffer? Pixelate(PixelBuffer img, Int32Rect area, int block)
+    /// <summary>
+    /// A mosaic nobody can undo. The usual one - every square the average of what was under it - can be undone where it
+    /// covers small writing: there are tools that try letter after letter until the squares match. Here a square gets only
+    /// the colour of its wider surroundings (28 px across or more, a little off by chance) and on top of that a brightness
+    /// drawn by lot, as strong as the contrast in the area. It looks like a mosaic of what was there and says nothing
+    /// about it. The same <paramref name="seed"/> gives the same squares (they don't flicker while the area is drawn).
+    /// </summary>
+    public static PixelBuffer? Pixelate(PixelBuffer img, Int32Rect area, int block, int seed)
     {
         area = Intersect(area, new Int32Rect(0, 0, img.Width, img.Height));
         if (area.Width <= 0 || area.Height <= 0) return null;
         block = Math.Max(2, block);
         int cols = (area.Width + block - 1) / block, rows = (area.Height + block - 1) / block;
-        var dst = new PixelBuffer(cols, rows);
+        int cell = Math.Max(28, 2 * block);
+        int cx = Math.Max(1, area.Width / cell), cy = Math.Max(1, area.Height / cell);
+
+        // average colour of every cell; brightness of every square, only to learn how strong the contrast is
+        var cellSum = new double[cx * cy * 4];
+        var blockSum = new double[cols * rows * 2];
+        int step = (long)area.Width * area.Height > 3_000_000 ? 2 : 1;
         var s = img.Data;
+        for (int y = 0; y < area.Height; y += step)
+        {
+            int i = ((area.Y + y) * img.Width + area.X) * 4;
+            int cellRow = Math.Min(cy - 1, y * cy / area.Height) * cx, blockRow = y / block * cols;
+            for (int x = 0; x < area.Width; x += step, i += 4 * step)
+            {
+                int c = (cellRow + Math.Min(cx - 1, (int)((long)x * cx / area.Width))) * 4, b = (blockRow + x / block) * 2;
+                cellSum[c] += s[i]; cellSum[c + 1] += s[i + 1]; cellSum[c + 2] += s[i + 2]; cellSum[c + 3]++;
+                blockSum[b] += 0.114 * s[i] + 0.587 * s[i + 1] + 0.299 * s[i + 2]; blockSum[b + 1]++;
+            }
+        }
+        for (int c = 0; c < cellSum.Length; c += 4)
+            for (int k = 0; k < 3; k++) cellSum[c + k] /= Math.Max(1, cellSum[c + 3]);
+        double spread = 0;
+        int counted = 0;
         for (int by = 0; by < rows; by++)
         for (int bx = 0; bx < cols; bx++)
         {
-            int x0 = area.X + bx * block, y0 = area.Y + by * block;
-            int x1 = Math.Min(x0 + block, area.X + area.Width), y1 = Math.Min(y0 + block, area.Y + area.Height);
-            long sb = 0, sg = 0, sr = 0, n = 0;
-            for (int y = y0; y < y1; y++)
+            int b = (by * cols + bx) * 2;
+            if (blockSum[b + 1] == 0) continue;
+            int c = (Math.Min(cy - 1, by * block * cy / area.Height) * cx + Math.Min(cx - 1, bx * block * cx / area.Width)) * 4;
+            double d = blockSum[b] / blockSum[b + 1] - (0.114 * cellSum[c] + 0.587 * cellSum[c + 1] + 0.299 * cellSum[c + 2]);
+            spread += d * d;
+            counted++;
+        }
+        // (in steps: a rough figure, not a measurement anybody could compare)
+        double contrast = Math.Clamp(Math.Round(Math.Sqrt(spread / Math.Max(1, counted)) / 6) * 6, 6, 42);
+        for (int c = 0; c < cx * cy; c++)
+        {
+            double off = Lot(seed, c, 0, 1) * Math.Max(9, contrast * 0.5);
+            for (int k = 0; k < 3; k++) cellSum[c * 4 + k] += off + Lot(seed, c, k, 2) * 3;
+        }
+
+        var dst = new PixelBuffer(cols, rows);
+        for (int by = 0; by < rows; by++)
+        {
+            double v = Math.Clamp((by + 0.5) * block / area.Height * cy - 0.5, 0, cy - 1);
+            int v0 = (int)v, v1 = Math.Min(cy - 1, v0 + 1);
+            for (int bx = 0; bx < cols; bx++)
             {
-                int row = y * img.Width;
-                for (int x = x0; x < x1; x++)
+                double u = Math.Clamp((bx + 0.5) * block / area.Width * cx - 0.5, 0, cx - 1);
+                int u0 = (int)u, u1 = Math.Min(cx - 1, u0 + 1);
+                double light = Lot(seed, bx, by, 3) * contrast;
+                int o = (by * cols + bx) * 4;
+                for (int k = 0; k < 3; k++)
                 {
-                    int i = (row + x) * 4;
-                    sb += s[i]; sg += s[i + 1]; sr += s[i + 2]; n++;
+                    double top = cellSum[(v0 * cx + u0) * 4 + k] * (1 - (u - u0)) + cellSum[(v0 * cx + u1) * 4 + k] * (u - u0);
+                    double low = cellSum[(v1 * cx + u0) * 4 + k] * (1 - (u - u0)) + cellSum[(v1 * cx + u1) * 4 + k] * (u - u0);
+                    double value = top * (1 - (v - v0)) + low * (v - v0) + light + Lot(seed, bx, by, 4 + k) * contrast * 0.12;
+                    dst.Data[o + k] = (byte)Math.Clamp(Math.Round(value), 0, 255);
                 }
+                dst.Data[o + 3] = 255;
             }
-            int o = (by * cols + bx) * 4;
-            if (n == 0) n = 1;
-            dst.Data[o] = (byte)(sb / n);
-            dst.Data[o + 1] = (byte)(sg / n);
-            dst.Data[o + 2] = (byte)(sr / n);
-            dst.Data[o + 3] = 255;
         }
         return dst;
+
+        // a number drawn by lot, most often near 0 and never beyond -2..2: always the same for the same place
+        static double Lot(int seed, int x, int y, int k)
+        {
+            double sum = 0;
+            for (int i = 0; i < 3; i++)
+            {
+                ulong h = (uint)seed + 0x9E3779B97F4A7C15UL * (ulong)(1 + (uint)x) + 0xC2B2AE3D27D4EB4FUL * (ulong)(1 + (uint)y) + 0x165667B19E3779F9UL * (ulong)(1 + k * 3 + i);
+                h = (h ^ (h >> 30)) * 0xBF58476D1CE4E5B9UL;
+                h = (h ^ (h >> 27)) * 0x94D049BB133111EBUL;
+                h ^= h >> 31;
+                sum += (h >> 11) / (double)(1UL << 53) * 2 - 1;
+            }
+            return Math.Clamp(sum, -2, 2);
+        }
     }
 
     public static Int32Rect Intersect(Int32Rect a, Int32Rect b)

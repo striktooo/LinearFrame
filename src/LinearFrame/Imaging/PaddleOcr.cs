@@ -1,63 +1,278 @@
 using System.Diagnostics;
-using System.Globalization;
-using System.Text;
+using System.Runtime.ExceptionServices;
 using System.Windows;
 using LinearFrame.Core;
 
 namespace LinearFrame.Imaging;
 
 /// <summary>
-/// PaddleOCR's PP-OCRv5 models (Baidu, Apache 2.0) run by ONNX Runtime: the part of text recognition that copes with
-/// photos. A detector finds every line of text - any size, slanted, on a crumpled label, on a busy background - and each
-/// line is cut out straight. The straightened lines are then read twice at the same time: by Windows' own engine (all of
-/// them stacked on one sheet - it knows Polish letters best) and by PP-OCR's Latin-script recogniser (~500 characters - it
-/// reads blurry, small or stylised text Windows gives up on); for every line the better reading wins. Word positions come
-/// back in the picture's own pixels, so text can be selected right on it. Offline, a few hundred ms.
+/// Reading the text in a picture with PaddleOCR's models (Baidu, Apache 2.0) run by ONNX Runtime - offline, everything on
+/// this computer's processor, screens and photos alike:
+/// 1. a detector finds every line of text - any size, slanted, on a crumpled label, on a busy background - and each line is
+///    cut out straight (PaddleOcr.Find.cs);
+/// 2. a small, quick recogniser (PP-OCRv6 tiny) reads all of them and says how sure it is of every letter;
+/// 3. words with a letter it isn't sure of go to a bigger one (PP-OCRv6 small: five times slower, gets ł, ą, ź right);
+/// 4. lines it doesn't know what to make of are mostly another writing system: which one shows in the letters it took them for
+///    (PaddleOcr.Script.cs), and that script's own recogniser reads them - Cyrillic, Greek, Arabic, Korean, Thai, Hindi,
+///    Tamil, Telugu (Japanese and Chinese are in the bigger recogniser). A small selection has too few letters for that:
+///    all of them are asked, and the one that is surest is believed;
+/// 5. small slips are put right (OcrFix.cs) and the pieces are put together to lines in reading order.
+/// Word positions come back in the picture's own pixels, so text can be selected right on it.
 /// </summary>
-internal static class PaddleOcr
+internal static partial class PaddleOcr
 {
-    public const string DetFile = "ch_PP-OCRv5_det_mobile.onnx";
-    public const string RecFile = "latin_PP-OCRv5_rec_mobile.onnx";
-    public const string DictFile = "ppocrv5_latin_dict.txt";
+    private const string FindFile = "PP-OCRv6_tiny_det.onnx";
+    private static readonly Reader Quick = new("PP-OCRv6_tiny_rec"), Careful = new("PP-OCRv6_small_rec");
 
-    // detection (DB): how big the detector sees the picture (small pictures enlarged, big ones shrunk - below 2000 px the
-    // small print of a photographed label gets lost) and its thresholds (as in PaddleOCR / RapidOCR)
-    private const int DetMinSide = 736, DetMaxSide = 2000;
-    private const float BinThresh = 0.3f, BoxThresh = 0.6f;
-    private const double UnclipRatio = 1.5;
-    private const int MinBoxSide = 3, MaxCandidates = 1000;
-    // recognition (CTC): lines 48 px tall, at least 320 px wide, several at once
-    private const int RecHeight = 48, RecMinWidth = 320, RecBatch = 8;
+    private static readonly Reader
+        Cyrillic = new("cyrillic_PP-OCRv5_mobile_rec", new Script("Cyrillic", false, ('\u0400', '\u052f'), ('\u1c80', '\u1c8f'))),
+        Greek = new("el_PP-OCRv5_mobile_rec", new Script("Greek", false, ('\u0370', '\u03ff'), ('\u1f00', '\u1fff'))),
+        Arabic = new("arabic_PP-OCRv5_mobile_rec", new Script("Arabic", true, ('\u0600', '\u06ff'), ('\u0750', '\u077f'), ('\u08a0', '\u08ff'), ('\ufb50', '\ufdff'), ('\ufe70', '\ufefe'))),
+        Korean = new("korean_PP-OCRv5_mobile_rec", new Script("Korean", false, ('\uac00', '\ud7a3'), ('\u1100', '\u11ff'), ('\u3130', '\u318f'))),
+        Thai = new("th_PP-OCRv5_mobile_rec", new Script("Thai", false, ('\u0e00', '\u0e7f'))),
+        Hindi = new("devanagari_PP-OCRv5_mobile_rec", new Script("Devanagari", false, ('\u0900', '\u097f'))),
+        Tamil = new("ta_PP-OCRv5_mobile_rec", new Script("Tamil", false, ('\u0b80', '\u0bff'))),
+        Telugu = new("te_PP-OCRv5_mobile_rec", new Script("Telugu", false, ('\u0c00', '\u0c7f')));
+
+    private static readonly Reader[] Everyone = { Quick, Careful, Cyrillic, Greek, Arabic, Korean, Thai, Hindi, Tamil, Telugu };
+
+    // The quick reader's word is taken when it is this sure of every letter (nearly always right then); a line it reads
+    // with less than this on average isn't in a script it knows (nine of ten Cyrillic, Greek, Arabic... lines, against
+    // three of a hundred in Latin letters).
+    private const float SureLetter = 0.97f, KnownLine = 0.9f;
+    // a reading that settles a line, and the least one that is shown at all
+    private const double Settled = 0.8;
     private const float MinScore = 0.6f;
-    // the sheet for Windows' engine: rows 44 px tall (letters ~26 px - what it reads best), well apart
-    private const int SheetRow = 44, SheetGap = 20, SheetMargin = 12;
+    // a picture with no more lines than this is a small selection
+    private const int FewLines = 6;
+
     // models stay loaded for a while after use (captures come in bursts), then the memory goes back
     private static readonly TimeSpan KeepLoaded = TimeSpan.FromSeconds(90);
 
-    private static readonly float[] DetMean = { 0.485f, 0.456f, 0.406f }, DetStd = { 0.229f, 0.224f, 0.225f };
+    /// <summary>How many lines are read at once. Never every core: the window and a playing video go on smoothly.</summary>
+    private static readonly int Cores = Math.Clamp(Environment.ProcessorCount * 5 / 8, 1, 10);
 
     private static readonly object Gate = new();
-    private static Onnx.Session? _det, _rec;
-    private static string[]? _classes;
+    private static Onnx.Session? _find;
     private static Timer? _release;
     private static bool _broken;
 
-    /// <summary>Timings of the last run (for the log and the dev tools).</summary>
+    /// <summary>The models that had to be loaded for this reading, with the time it took (for the log).</summary>
+    private static readonly List<string> Loads = new();
+
+    /// <summary>What the last reading took (for the log and the dev tools).</summary>
     public static string LastTimings { get; private set; } = "";
 
-    /// <summary>For the dev tools: every line the detector found last time, both readings of it, and which one was taken.</summary>
-    internal static List<(Point[] Corners, string Text, float Score, string Windows, bool WindowsWon)> LastLines { get; } = new();
+    /// <summary>For the dev tools: every line the detector found last time, its readings, and whose was taken.</summary>
+    internal static List<(Point[] Corners, string Text, float Score, string By, string Quick, bool Shown)> LastLines { get; } = new();
+    /// <summary>...with every reading that was asked for on the way.</summary>
+    internal static bool Trace { get; set; }
 
     /// <summary>The runtime and the models are in the engine folder (and didn't fail to load).</summary>
-    public static bool Available => !_broken
-        && AppPaths.FindEngineFile("onnxruntime.dll") != null && AppPaths.FindEngineFile(DetFile) != null
-        && AppPaths.FindEngineFile(RecFile) != null && AppPaths.FindEngineFile(DictFile) != null;
+    public static bool Available => !_broken && AppPaths.FindEngineFile("onnxruntime.dll") != null && AppPaths.FindEngineFile(FindFile) != null
+                                    && Quick.Installed && Careful.Installed;
+
+    /// <summary>A line on its way through the readers.</summary>
+    private sealed class Line
+    {
+        /// <summary>The line as it stands; one running up or down the page both ways round.</summary>
+        public Crop[] Ways;
+        /// <summary>The way round that reads best so far, its best reading and how much that is worth (0..1).</summary>
+        public Crop Crop;
+        public Reading? Quick, Best;
+        public double Score;
+        /// <summary>For the dev tools (<see cref="Trace"/>): the readings that were asked for.</summary>
+        public string Tried = "";
+
+        public Line(Crop[] ways)
+        {
+            Ways = ways;
+            Crop = ways[0];
+        }
+
+        public void ReadQuickly(PixelBuffer px, bool tidy)
+        {
+            foreach (var way in Ways)
+            {
+                var r = PaddleOcr.Quick.Read(px, way, tidy);
+                if (Quick != null && r.Mean <= Quick.Mean) continue;
+                Quick = Best = r;
+                Crop = way;
+            }
+            // (others are preferred over it when they are about as sure)
+            Score = Quick!.Mean * 0.9;
+            if (Quick.Mean >= KnownLine) Ways = new[] { Crop };
+        }
+
+        /// <summary>The readers to ask, one after the other until one of them settles it.</summary>
+        public readonly List<Reader> Plan = new();
+        /// <summary>There is enough of the planned script on the page to take its reader's word when it isn't too sure.</summary>
+        public bool Proven;
+        public void ReadAsPlanned(PixelBuffer px, bool tidy)
+        {
+            foreach (var reader in Plan)
+            {
+                Ask(reader, px, tidy, out var said);
+                Lost = reader == Careful && (Worth(said, Quick!.Count) < Settled || said.Count < 0.7 * Quick.Count);
+                // (nobody but a script's own reader can make anything of its letters: when it found them, that's it)
+                if (Best!.By == reader && Score >= (reader.Script != null && Proven && Best.OwnShare() >= 0.5 ? MinScore : Settled)) return;
+            }
+        }
+
+        /// <summary>Not even the bigger general reader makes sense of it: a script it doesn't know - or no text at all.</summary>
+        public bool Lost;
+
+        /// <summary>
+        /// A script's reader is asked about a <see cref="Lost"/> line: how much its answer is worth - nothing, when it isn't
+        /// at least two letters of its own script (they all know Latin letters and digits as well).
+        /// </summary>
+        public (double Worth, Reading Reading, Crop Way) Try(Reader reader, PixelBuffer px)
+        {
+            double worth = Ask(reader, px, tidy: false, out var said, keep: false);
+            int own = said.Glyphs.Count(g => g.Text.Length > 0 && reader.Script!.Has(g.Text[0]));
+            return (own >= 2 && own >= 0.4 * said.Count ? worth : 0, said, _way);
+        }
+
+        public void Take((double Worth, Reading Reading, Crop Way) answer)
+        {
+            (Score, Best, Crop) = answer;
+            Lost = false;
+        }
+
+        private Crop _way = null!;
+
+        /// <summary>Reads it (both ways round) and keeps the reading if it is worth more than the best one so far.</summary>
+        /// <param name="said">what this reader made of it</param>
+        private double Ask(Reader reader, PixelBuffer px, bool tidy, out Reading said, bool keep = true)
+        {
+            said = null!;
+            double most = -1;
+            foreach (var way in Ways)
+            {
+                var r = reader.Read(px, way, tidy);
+                double worth = Worth(r, Quick!.Count);
+                if (Trace) Tried += FormattableString.Invariant($"  || {reader.Name} {worth:0.00} (at {Score:0.00}) {r.Text}");
+                if (worth > most) (most, said, _way) = (worth, r, way);
+            }
+            if (keep && most > Score) (Score, Best, Crop) = (most, said, _way);
+            return most;
+        }
+
+        /// <summary>
+        /// The doubtful words of a line that is fine otherwise go to the bigger reader, cut out at the gaps around them -
+        /// or all of it, when that is hardly more.
+        /// </summary>
+        public void ReadDoubtful(PixelBuffer px, bool tidy)
+        {
+            var quick = Quick!.Glyphs;
+            var parts = Doubtful(px, quick);
+            double least = Crop.H * ReadMinWidth / ReadHeight;
+            if (parts == null || parts.Sum(p => Math.Max(least, p.U1 - p.U0)) > 0.7 * Math.Max(least, Crop.W))
+            {
+                Plan.Add(Careful);
+                ReadAsPlanned(px, tidy);
+                return;
+            }
+            var line = new List<Glyph>(quick.Count + 4);
+            int at = 0;
+            foreach (var (from, to, u0, u1) in parts)
+            {
+                line.AddRange(quick.GetRange(at, from - at));
+                at = to;
+                var before = new Reading(PaddleOcr.Quick, quick.GetRange(from, to - from));
+                var r = Careful.Read(px, Crop.Part(u0, u1), tidy);
+                if (Trace) Tried += FormattableString.Invariant($"  || part {r.Mean:0.00} (at {before.Mean:0.00}) {r.Text}");
+                line.AddRange(Worth(r, before.Count) >= before.Mean * 0.9 ? r.Glyphs.Select(g => g with { U = g.U + u0 }) : before.Glyphs);
+            }
+            line.AddRange(quick.GetRange(at, quick.Count - at));
+            Best = new Reading(Careful, line);
+            Score = Best.Mean;
+        }
+
+        /// <summary>
+        /// Where the words with a doubtful letter are: glyphs from..to, and the stretch of the line with half a gap on either
+        /// side. Neighbours go together; null when the gaps can't be told in the picture.
+        /// </summary>
+        private List<(int From, int To, double U0, double U1)>? Doubtful(PixelBuffer px, List<Glyph> line)
+        {
+            var words = new List<(int From, int To, bool Doubt)>();
+            for (int i = 0; i < line.Count; i++)
+            {
+                if (line[i].IsSpace) continue;
+                int from = i;
+                bool doubt = false;
+                for (; i < line.Count && !line[i].IsSpace; i++) doubt |= line[i].P < SureLetter;
+                words.Add((from, i, doubt));
+            }
+            var parts = new List<(int From, int To, double U0, double U1)>();
+            for (int w = 0; w < words.Count; w++)
+            {
+                if (!words[w].Doubt) continue;
+                int first = w, last = w;
+                // (a short word between two doubtful ones isn't worth two cuts)
+                while (last + 1 < words.Count && (words[last + 1].Doubt || last + 2 < words.Count && words[last + 2].Doubt && words[last + 1].To - words[last + 1].From <= 4)) last++;
+                double u0 = 0, u1 = Crop.W;
+                for (; first > 0; first--)
+                    if (Crop.Gap(px, line[words[first - 1].To - 1].U, line[words[first].From].U) is { } gap) { u0 = gap; break; }
+                for (; last + 1 < words.Count; last++)
+                    if (Crop.Gap(px, line[words[last].To - 1].U, line[words[last + 1].From].U) is { } gap) { u1 = gap; break; }
+                if (first == 0 && last == words.Count - 1) return null;
+                if (parts.Count > 0 && words[first].From < parts[^1].To) { first = words.FindIndex(x => x.From == parts[^1].From); u0 = parts[^1].U0; parts.RemoveAt(parts.Count - 1); }
+                parts.Add((words[first].From, words[last].To, u0, u1));
+                w = last;
+            }
+            return parts;
+        }
+    }
 
     /// <summary>
-    /// The text in <paramref name="px"/>. <paramref name="windows"/>: Windows' engine for the sheet of straightened lines
-    /// (null: PP-OCR reads alone).
+    /// A small selection - a word, a line or two - says too little about its script for <see cref="PlanStrange"/> to tell.
+    /// When nobody has made sense of it, every script's reader gets a look, the likeliest first, until one is quite sure:
+    /// the right one nearly always is (0.9 and more), the wrong ones and icons hardly ever get to 0.8.
+    /// (A photo has more in it that only looks like a line: there it is just the likeliest three.)
     /// </summary>
-    public static OcrText? Recognize(PixelBuffer px, CancellationToken ct, Func<PixelBuffer, CancellationToken, List<OcrLine>?>? windows)
+    private static void AskAround(List<Line> lines, PixelBuffer px, bool screen, CancellationToken ct)
+    {
+        const double Sure = 0.9, Fair = 0.85;
+        int most = screen ? Hints.Scripts : 3;
+        Reader? known = null;
+        foreach (var l in lines.Where(l => l.Lost && l.Crop.Ratio >= 1.1).OrderByDescending(l => l.Crop.Ratio))
+        {
+            var fit = Hints.Fit(l.Quick!, numbers: false);
+            var ask = Enumerable.Range(0, Hints.Scripts).OrderByDescending(k => fit[k]).Select(k => Hints.Columns[k]!).Where(r => r.Installed)
+                .OrderByDescending(r => r == known).Take(most).ToList();
+            (double Worth, Reading Reading, Crop Way) best = default;
+            foreach (var reader in ask)
+            {
+                ct.ThrowIfCancellationRequested();
+                var answer = l.Try(reader, px);
+                if (answer.Worth > best.Worth) best = answer;
+                if (best.Worth >= Sure) break;
+            }
+            if (best.Worth >= (best.Reading?.Count >= 3 ? Fair : Sure))
+            {
+                l.Take(best);
+                known = best.Reading!.By;
+            }
+            else most = Math.Min(most, 2); // (an icon or a picture: no point in asking everybody about the next one)
+        }
+    }
+
+    /// <summary>
+    /// How far a reading can be believed: how sure the reader is, less when it left out most of what is there (the general
+    /// readers pass over letters of a script they don't know - and are quite sure of the few they do give), and less for
+    /// a script's own reader when there is nothing of its script in the line (Latin text is the general readers' job).
+    /// <paramref name="quickly"/>: how many letters the quick reader saw.
+    /// </summary>
+    private static double Worth(Reading r, double quickly)
+    {
+        if (r.Count == 0) return 0;
+        double all = Math.Min(1, r.Count / Math.Max(1, quickly * 0.6));
+        return r.Mean * all * (r.OwnShare() >= 0.3 ? 1 : 0.8);
+    }
+
+    /// <summary>The text in <paramref name="px"/>, or null when the models aren't there. <paramref name="screen"/>: a screenshot rather than a photo.</summary>
+    public static OcrText? Recognize(PixelBuffer px, bool screen, CancellationToken ct)
     {
         lock (Gate)
         {
@@ -66,79 +281,204 @@ internal static class PaddleOcr
             try
             {
                 var sw = Stopwatch.StartNew();
+                Loads.Clear();
+                // (the bigger one is hardly ever not needed: it loads while the lines are being found)
+                _ = Task.Run(Quick.Load);
+                _ = Task.Run(Careful.Load);
                 var src = Opaque(px);
-                var found = Detect(src, DetMaxSide, ct, out string detInfo);
-                long detMs = sw.ElapsedMilliseconds;
-                // every line as it reads; a line running up or down the page also the other way round (which way its
-                // letters stand shows only when they are read: the better reading decides)
-                var crops = new List<Crop>();
-                var lineOf = new List<int>();
-                for (int i = 0; i < found.Count; i++)
-                    foreach (var q in found[i].Flipped is { } f ? new[] { found[i].Main, f } : new[] { found[i].Main })
-                    {
-                        crops.Add(new Crop(q, src.Width, src.Height));
-                        lineOf.Add(i);
-                    }
-                // Windows' engine reads the straightened lines on another thread while PP-OCR reads them here
-                long winMs = 0;
-                var theirsTask = windows == null || crops.Count == 0 ? null : Task.Run(() =>
+                var lines = Find(src, screen, ct, out string findInfo)
+                    .Select(f => new Line(f.Flipped is { } other ? new[] { new Crop(f.Main, src), new Crop(other, src) } : new[] { new Crop(f.Main, src) }))
+                    .OrderByDescending(l => l.Crop.Ratio * l.Ways.Length).ToList(); // (the long ones first: the cores finish together)
+                long findMs = sw.ElapsedMilliseconds;
+
+                Each(lines, ct, (l, last) => l.ReadQuickly(src, last));
+                long quickMs = sw.ElapsedMilliseconds - findMs;
+
+                // lines the quick reader doesn't know what to make of, and those with a doubtful letter
+                PlanStrange(lines);
+                var again = lines.Where(l => l.Plan.Count > 0 || l.Quick!.Mean >= KnownLine && l.Quick.Lowest < SureLetter).ToList();
+                int strange = again.Count(l => l.Plan.Count > 0);
+                Each(again, ct, (l, last) =>
                 {
-                    var t = Stopwatch.StartNew();
-                    try { return ReadWithWindows(src, crops, windows, ct); }
-                    finally { winMs = t.ElapsedMilliseconds; }
-                }, ct);
-                // When the reading below is cancelled (the viewer moved on to the next picture) nobody waits for this
-                // task any more - its own "cancelled" must not surface later as an unobserved error in the log.
-                theirsTask?.Forget();
-                var mine = ReadCrops(src, crops, ct, out string recInfo);
-                List<OcrWord>[]? theirs = null;
-                if (theirsTask != null)
-                {
-                    try { theirs = theirsTask.GetAwaiter().GetResult(); }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception ex) { Log.Warn("OCR sheet: " + ex.Message); }
-                }
-                var lines = new List<Crop>();
-                var chosen = new List<OcrWord>?[found.Count];
-                int byWindows = 0;
-                LastLines.Clear();
-                for (int i = 0; i < found.Count; i++)
-                {
-                    // the way round that reads best
-                    int best = -1;
-                    for (int c = 0; c < crops.Count; c++)
-                        if (lineOf[c] == i && (best < 0 || mine[c].Score > mine[best].Score)) best = c;
-                    lines.Add(crops[best]);
-                    chosen[i] = Choose(mine[best], theirs?[best], out bool windowsWon, out string theirText);
-                    if (windowsWon) byWindows++;
-                    // PP-OCR's own reading: Polish letters it dropped put back from the Windows spelling dictionary
-                    else if (chosen[i] is { Count: > 0 } words) chosen[i] = SpellFix.Fix(words);
-                    var q = crops[best].Q;
-                    LastLines.Add((new[] { q.TL, q.TR, q.BR, q.BL }, mine[best].Text, mine[best].Score, theirText, windowsWon));
-                }
-                LastTimings = $"{px.Width}×{px.Height}: detect {detMs} ms ({detInfo}; {found.Count} lines), " +
-                              $"read {sw.ElapsedMilliseconds - detMs} ms (PP-OCR {recInfo}; Windows {winMs} ms, {byWindows} of its readings taken)";
-                return new OcrText(JoinPieces(lines, chosen));
+                    if (l.Plan.Count > 0) l.ReadAsPlanned(src, last);
+                    else l.ReadDoubtful(src, last);
+                });
+                if (lines.Count <= FewLines) AskAround(lines, src, screen, ct);
+                long againMs = sw.ElapsedMilliseconds - findMs - quickMs;
+
+                var text = Assemble(lines);
+                var by = lines.Where(l => l.Best is { Count: > 0 }).GroupBy(l => l.Best!.By.Name).Select(g => $"{g.Key} {g.Count()}");
+                string loads;
+                lock (Loads) loads = Loads.Count == 0 ? "" : "; loaded " + string.Join(", ", Loads);
+                LastTimings = $"{px.Width}×{px.Height}: find {findMs} ms ({findInfo}; {lines.Count} lines), quick {quickMs} ms, " +
+                              $"again {againMs} ms ({strange} strange, {again.Count - strange} doubtful), " +
+                              $"finish {sw.ElapsedMilliseconds - findMs - quickMs - againMs} ms; read by {string.Join(", ", by)}{loads}";
+                return text;
             }
             finally { ScheduleRelease(); }
         }
     }
 
-    // ------------------------------------------------------------------ loading
+    // ------------------------------------------------------------------ putting it together
+
+    /// <summary>The lines worth showing, slips put right, in reading order.</summary>
+    private static OcrText Assemble(List<Line> lines)
+    {
+        LastLines.Clear();
+        var kept = lines.Where(Believable).ToList();
+        var mended = OcrFix.Mend(kept.Select(l => l.Best!.Glyphs).ToList());
+        var pieces = new List<Piece>();
+        for (int i = 0; i < kept.Count; i++)
+        {
+            var words = Words(mended[i], kept[i].Crop, out bool rightToLeft, out int letters);
+            if (words.Count > 0) pieces.Add(new Piece(kept[i].Crop, words, rightToLeft, letters));
+        }
+        foreach (var l in lines)
+        {
+            var q = l.Crop.Q;
+            string unsure = !Trace ? "" : string.Concat(l.Best!.Glyphs.Where(g => g.P < 0.95f && !g.IsSpace).Take(12)
+                .Select(g => FormattableString.Invariant($" {g.Text}/{g.Second} {g.P:.00}/{g.P2:.00}")));
+            LastLines.Add((new[] { q.TL, q.TR, q.BR, q.BL }, l.Best!.Text, l.Best.Mean, l.Best.By.Name, l.Quick!.Text + l.Tried + (unsure.Length > 0 ? "  || unsure:" + unsure : ""), kept.Contains(l)));
+        }
+        return new OcrText(Join(pieces));
+    }
+
+    /// <summary>One or two letters are only believed when the readers are very sure (an icon is not a "V").</summary>
+    private static bool Believable(Line l)
+    {
+        var r = l.Best!;
+        if (r.Count == 0 || r.Mean < MinScore) return false;
+        if (r.Count > 2) return true;
+        if (r.Count == 2) return r.Mean >= 0.85f;
+        return (r.By == l.Quick!.By ? r.Mean : (r.Mean + l.Quick.Mean) / 2) >= 0.9f || r.By.Script != null && r.Mean >= 0.95f && r.OwnShare() == 1;
+    }
+
+    /// <summary>A line as found, read: its words in reading order.</summary>
+    private sealed record Piece(Crop Crop, List<OcrWord> Words, bool RightToLeft, int Letters);
+
+    /// <summary>
+    /// The line's words with their boxes: a letter reaches halfway to its neighbours. Readers give the letters from left to
+    /// right as they stand; a line in Arabic letters is turned into the order it is read (and typed) in.
+    /// </summary>
+    private static List<OcrWord> Words(List<Glyph> line, Crop crop, out bool rightToLeft, out int letters)
+    {
+        int n = line.Count;
+        double pitch = n > 1 ? (line[n - 1].U - line[0].U) / (n - 1) : crop.W;
+        var cells = new List<(string Text, double U0, double U1)>(n);
+        for (int i = 0; i < n; i++)
+            cells.Add((line[i].Text,
+                n == 1 ? 0 : i > 0 ? (line[i - 1].U + line[i].U) / 2 : Math.Max(0, line[0].U - pitch / 2),
+                n == 1 ? crop.W : i < n - 1 ? (line[i].U + line[i + 1].U) / 2 : Math.Min(crop.W, line[n - 1].U + pitch / 2)));
+
+        int rtl = cells.Count(c => c.Text.Length > 0 && Arabic.Script!.Has(c.Text[0])), all = cells.Count(c => c.Text.Length > 0 && char.IsLetter(c.Text, 0));
+        letters = all;
+        rightToLeft = rtl > 0 && rtl * 2 >= all;
+        if (rightToLeft) cells = OcrFix.ReadingOrder(cells, c => c.Text, (c, t) => (t, c.U0, c.U1));
+
+        var words = new List<OcrWord>();
+        int a = -1;
+        for (int i = 0; i <= n; i++)
+        {
+            if (i < n && cells[i].Text != " ") { if (a < 0) a = i; continue; }
+            if (a < 0) continue;
+            var word = cells.GetRange(a, i - a);
+            words.Add(new OcrWord(string.Concat(word.Select(c => c.Text)), crop.Box(word.Min(c => c.U0), word.Max(c => c.U1))));
+            a = -1;
+        }
+        return words;
+    }
+
+    /// <summary>
+    /// Pieces of one line put back together (the detector splits a line at wide gaps: "Faktura" | "VAT nr ..."), measured
+    /// along the line's own slant - so tilted lines on a photo don't get mixed up with the ones above and below - and the
+    /// lines put in reading order: down the page, then along it.
+    /// </summary>
+    private static List<OcrLine> Join(List<Piece> pieces)
+    {
+        int n = pieces.Count;
+        if (n == 0) return new List<OcrLine>();
+        var parent = Enumerable.Range(0, n).ToArray();
+        int Root(int i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; }
+        for (int i = 0; i < n; i++)
+            for (int j = i + 1; j < n; j++)
+            {
+                Crop a = pieces[i].Crop, b = pieces[j].Crop;
+                var u = a.Along;
+                if (Math.Abs(Vector.CrossProduct(u, b.Along)) > 0.17) continue; // more than ~10° apart
+                var v = new Vector(-u.Y, u.X);
+                var d = b.Centre - a.Centre;
+                if (Math.Abs(d * v) > 0.4 * Math.Min(a.H, b.H)) continue;     // not on the same line
+                double gap = Math.Max(0, Math.Abs(d * u) - (a.W + b.W) / 2);
+                if (gap < 1.8 * Math.Max(a.H, b.H)) parent[Root(i)] = Root(j);
+            }
+
+        // the page's direction: the long lines' average slant; and which side its lines begin on
+        var dir = pieces.Aggregate(new Vector(0, 0), (s, p) => s + p.Crop.Along * p.Crop.W);
+        dir = dir.Length < 1e-9 ? new Vector(1, 0) : dir / dir.Length;
+        var down = new Vector(-dir.Y, dir.X);
+        if (pieces.Where(p => p.RightToLeft).Sum(p => p.Letters) * 2 > pieces.Sum(p => p.Letters)) dir = -dir;
+        return Enumerable.Range(0, n).GroupBy(Root)
+            .Select(g =>
+            {
+                var parts = g.Select(i => pieces[i]).ToList();
+                var along = parts.MaxBy(p => p.Crop.W)!.Crop.Along;
+                bool rightToLeft = parts.Where(p => p.RightToLeft).Sum(p => p.Letters) * 2 > parts.Sum(p => p.Letters);
+                var line = parts.OrderBy(p => (Vector)p.Crop.Centre * along * (rightToLeft ? -1 : 1)).SelectMany(p => p.Words).ToList();
+                var centre = parts.Select(p => (Vector)p.Crop.Centre).Aggregate((s, c) => s + c) / parts.Count;
+                return (Line: new OcrLine(line), Down: centre * down, Along: centre * dir, Height: parts.Max(p => p.Crop.H));
+            })
+            .OrderBy(l => l.Down).ThenBy(l => l.Along)
+            .Aggregate(new List<(OcrLine Line, double Down, double Along, double Height)>(), (list, l) =>
+            {
+                // lines side by side (columns, "Label   value" far apart) keep their order within a row
+                int at = list.Count;
+                while (at > 0 && Math.Abs(list[at - 1].Down - l.Down) < 0.4 * Math.Min(list[at - 1].Height, l.Height) && list[at - 1].Along > l.Along) at--;
+                list.Insert(at, l);
+                return list;
+            })
+            .Select(l => l.Line).ToList();
+    }
+
+    // ------------------------------------------------------------------ housekeeping
+
+    /// <summary>
+    /// <paramref name="body"/> for every item, several at once; its second argument is true for the item that ends the list.
+    /// Errors (and a cancelled reading) come out as they are.
+    /// </summary>
+    private static void Each<T>(IReadOnlyList<T> items, CancellationToken ct, Action<T, bool> body)
+    {
+        int next = -1, n = items.Count;
+        void Work()
+        {
+            int i;
+            while ((i = Interlocked.Increment(ref next)) < n)
+            {
+                ct.ThrowIfCancellationRequested();
+                body(items[i], i == n - 1);
+            }
+        }
+        int helpers = Math.Min(Cores, n) - 1;
+        if (helpers <= 0) { Work(); return; }
+        var tasks = new Task[helpers];
+        for (int k = 0; k < helpers; k++) tasks[k] = Task.Run(Work);
+        Exception? error = null;
+        try { Work(); }
+        catch (Exception ex) { error = ex; next = n; }
+        foreach (var t in tasks)
+        {
+            try { t.GetAwaiter().GetResult(); }
+            catch (Exception ex) { error ??= ex; Volatile.Write(ref next, n); }
+        }
+        if (error != null) ExceptionDispatchInfo.Capture(error).Throw();
+    }
 
     private static bool Load()
     {
-        if (_det != null && _rec != null && _classes != null) return true;
         if (_broken) return false;
         try
         {
-            var sw = Stopwatch.StartNew();
-            // the recogniser's classes: CTC "blank", the dictionary, and a space at the end (PaddleOCR's use_space_char)
-            var dict = File.ReadAllLines(AppPaths.FindEngineFile(DictFile)!, Encoding.UTF8).Where(l => l.Length > 0);
-            _classes = new[] { "" }.Concat(dict).Append(" ").ToArray();
-            _det ??= new Onnx.Session(AppPaths.FindEngineFile(DetFile)!);
-            _rec ??= new Onnx.Session(AppPaths.FindEngineFile(RecFile)!);
-            Log.Info($"PP-OCRv5 loaded in {sw.ElapsedMilliseconds} ms ({_classes.Length} classes)");
+            _find ??= new Onnx.Session(AppPaths.FindEngineFile(FindFile)!, Math.Clamp(Environment.ProcessorCount / 2, 1, 8));
+            if (!Quick.Load()) throw new InvalidOperationException("no quick reader");
             return true;
         }
         catch (Exception ex)
@@ -152,700 +492,22 @@ internal static class PaddleOcr
 
     private static void ScheduleRelease()
     {
-        _release ??= new Timer(_ => { lock (Gate) Unload(); });
+        _release ??= new Timer(_ =>
+        {
+            lock (Gate) Unload();
+            // (the pictures, the letters of the scripts and what the runtime has freed go with them)
+            Application.Current?.Dispatcher.BeginInvoke(new Action(() => Memory.TrimSoon(500)));
+        });
         _release.Change(KeepLoaded, Timeout.InfiniteTimeSpan);
     }
 
     private static void Unload()
     {
-        _det?.Dispose();
-        _rec?.Dispose();
-        _det = _rec = null;
+        _find?.Dispose();
+        _find = null;
+        foreach (var r in Everyone) r.Unload();
     }
 
     /// <summary>The models are in memory (they stay <see cref="KeepLoaded"/> after the last reading) - for the log.</summary>
-    internal static bool Loaded => _det != null || _rec != null;
-
-    /// <summary>Transparent pixels on white (a logo, a sticker) - the models read opaque pictures.</summary>
-    private static PixelBuffer Opaque(PixelBuffer px)
-    {
-        var d = px.Data;
-        bool clear = false;
-        for (int i = 3; i < d.Length; i += 4) if (d[i] != 255) { clear = true; break; }
-        if (!clear) return px;
-        var o = new PixelBuffer(px.Width, px.Height);
-        var e = o.Data;
-        for (int i = 0; i < d.Length; i += 4)
-        {
-            int a = d[i + 3], na = 255 - a;
-            e[i] = (byte)((d[i] * a + 255 * na + 127) / 255);
-            e[i + 1] = (byte)((d[i + 1] * a + 255 * na + 127) / 255);
-            e[i + 2] = (byte)((d[i + 2] * a + 255 * na + 127) / 255);
-            e[i + 3] = 255;
-        }
-        return o;
-    }
-
-    /// <summary>
-    /// The picture's colour at (<paramref name="x"/>, <paramref name="y"/>) - pixel centres at .5 - averaged over a
-    /// footprint of <paramref name="fx"/>×<paramref name="fy"/> source pixels when shrinking (no shimmer on small text).
-    /// Outside the picture its edge continues.
-    /// </summary>
-    private static void Sample(PixelBuffer px, double x, double y, double fx, double fy, out float b, out float g, out float r)
-    {
-        int nx = fx > 1.5 ? Math.Min(4, (int)Math.Ceiling(fx)) : 1, ny = fy > 1.5 ? Math.Min(4, (int)Math.Ceiling(fy)) : 1;
-        float sb = 0, sg = 0, sr = 0;
-        var d = px.Data;
-        int w = px.Width, h = px.Height;
-        for (int j = 0; j < ny; j++)
-            for (int i = 0; i < nx; i++)
-            {
-                double sx = x + (nx == 1 ? 0 : ((i + 0.5) / nx - 0.5) * fx) - 0.5;
-                double sy = y + (ny == 1 ? 0 : ((j + 0.5) / ny - 0.5) * fy) - 0.5;
-                if (sx < 0) sx = 0; else if (sx > w - 1) sx = w - 1;
-                if (sy < 0) sy = 0; else if (sy > h - 1) sy = h - 1;
-                int x0 = (int)sx, y0 = (int)sy;
-                int x1 = x0 + 1 < w ? x0 + 1 : x0, y1 = y0 + 1 < h ? y0 + 1 : y0;
-                float ax = (float)(sx - x0), ay = (float)(sy - y0);
-                int i00 = (y0 * w + x0) * 4, i10 = (y0 * w + x1) * 4, i01 = (y1 * w + x0) * 4, i11 = (y1 * w + x1) * 4;
-                float w00 = (1 - ax) * (1 - ay), w10 = ax * (1 - ay), w01 = (1 - ax) * ay, w11 = ax * ay;
-                sb += d[i00] * w00 + d[i10] * w10 + d[i01] * w01 + d[i11] * w11;
-                sg += d[i00 + 1] * w00 + d[i10 + 1] * w10 + d[i01 + 1] * w01 + d[i11 + 1] * w11;
-                sr += d[i00 + 2] * w00 + d[i10 + 2] * w10 + d[i01 + 2] * w01 + d[i11 + 2] * w11;
-            }
-        float n = nx * ny;
-        b = sb / n;
-        g = sg / n;
-        r = sr / n;
-    }
-
-    // ------------------------------------------------------------------ detection
-
-    /// <summary>
-    /// A text line in the picture: its corners (picture pixels) as its reader sees them - top-left, top-right, bottom-right,
-    /// bottom-left of the letters. For a line running down the page "top-left" is a corner on its right side.
-    /// </summary>
-    private readonly record struct Quad(Point TL, Point TR, Point BR, Point BL);
-
-    /// <summary>A found line: a rectangle at any angle - centre, its long axis, half length and half width.</summary>
-    private readonly record struct RotRect(Point Centre, Vector Axis, double HalfLong, double HalfShort);
-
-    private static List<(Quad Main, Quad? Flipped)> Detect(PixelBuffer px, int maxSide, CancellationToken ct, out string info)
-    {
-        var sw = Stopwatch.StartNew();
-        int w = px.Width, h = px.Height;
-        // a margin around the picture (its edge pixels continued): text at the very edge of a tight selection is still found
-        int pad = Math.Clamp(Math.Min(w, h) / 16, 6, 32);
-        int pw = w + 2 * pad, ph = h + 2 * pad;
-        double k = Math.Min(pw, ph) < DetMinSide ? (double)DetMinSide / Math.Min(pw, ph) : 1;
-        if (Math.Max(pw, ph) * k > maxSide) k = (double)maxSide / Math.Max(pw, ph);
-        int dw = Math.Max(32, (int)Math.Round(pw * k / 32) * 32), dh = Math.Max(32, (int)Math.Round(ph * k / 32) * 32);
-        double sx = (double)pw / dw, sy = (double)ph / dh; // detector pixel → padded picture pixel
-
-        var input = new float[3 * dw * dh];
-        int plane = dw * dh;
-        Parallel.For(0, dh, y =>
-        {
-            for (int x = 0; x < dw; x++)
-            {
-                Sample(px, (x + 0.5) * sx - pad, (y + 0.5) * sy - pad, sx, sy, out float b, out float g, out float r);
-                int o = y * dw + x;
-                // BGR planes, ImageNet mean / std per plane - how PaddleOCR feeds its detector
-                input[o] = (b / 255f - DetMean[0]) / DetStd[0];
-                input[plane + o] = (g / 255f - DetMean[1]) / DetStd[1];
-                input[2 * plane + o] = (r / 255f - DetMean[2]) / DetStd[2];
-            }
-        });
-        ct.ThrowIfCancellationRequested();
-        long prepMs = sw.ElapsedMilliseconds;
-        var (prob, shape) = _det!.Run(input, new long[] { 1, 3, dh, dw });
-        long runMs = sw.ElapsedMilliseconds - prepMs;
-        int W = (int)shape[^1], H = (int)shape[^2];
-        if (DumpDir != null) DumpMap(prob, W, H, $"det-{W}x{H}.png");
-
-        // text pixels, grown by one pixel right and down (RapidOCR's 2×2 dilation: broken strokes join up)
-        var mask = new byte[W * H];
-        for (int i = 0; i < mask.Length; i++) mask[i] = prob[i] > BinThresh ? (byte)1 : (byte)0;
-        for (int y = H - 1; y >= 0; y--)
-            for (int x = W - 1; x >= 0; x--)
-            {
-                int i = y * W + x;
-                if (mask[i] != 0) continue;
-                if (x > 0 && mask[i - 1] != 0 || y > 0 && (mask[i - W] != 0 || x > 0 && mask[i - W - 1] != 0)) mask[i] = 1;
-            }
-
-        var quads = new List<(Quad Main, Quad? Flipped)>();
-        var stack = new Stack<int>();
-        var pixels = new List<int>();
-        for (int start = 0; start < mask.Length && quads.Count < MaxCandidates; start++)
-        {
-            if (mask[start] == 0) continue;
-            // one connected blob (8 neighbours); visited pixels are cleared
-            pixels.Clear();
-            mask[start] = 0;
-            stack.Push(start);
-            while (stack.Count > 0)
-            {
-                int p = stack.Pop();
-                pixels.Add(p);
-                int py = p / W, pxx = p - py * W;
-                for (int dy = -1; dy <= 1; dy++)
-                {
-                    int yy = py + dy;
-                    if (yy < 0 || yy >= H) continue;
-                    for (int dx = -1; dx <= 1; dx++)
-                    {
-                        int xx = pxx + dx;
-                        if (xx < 0 || xx >= W) continue;
-                        int q = yy * W + xx;
-                        if (mask[q] == 0) continue;
-                        mask[q] = 0;
-                        stack.Push(q);
-                    }
-                }
-            }
-            if (pixels.Count < 6) continue;
-            if (BoxOf(pixels, W, prob, out var rect))
-            {
-                // back to the picture's pixels (without the margin)
-                var (main, flipped) = Orient(rect, p => new Point(p.X * sx - pad, p.Y * sy - pad));
-                if (Dist(main.TL, main.TR) <= 3 || Dist(main.TL, main.BL) <= 3) continue;
-                quads.Add((main, flipped));
-            }
-        }
-        info = $"{dw}×{dh}: prepare {prepMs} ms, model {runMs} ms, boxes {sw.ElapsedMilliseconds - prepMs - runMs} ms";
-        return quads;
-    }
-
-    /// <summary>
-    /// The blob's smallest rotated rectangle, grown back to the size of the text (DB "unclip": the detector marks a shrunk
-    /// core of each line). False for specks and weak finds - scored by the mean text probability of the blob itself
-    /// (PaddleOCR's "slow" score), so a bent line - small digits along a barcode, bigger ones after them - isn't punished
-    /// for the empty corners of its rectangle.
-    /// </summary>
-    private static bool BoxOf(List<int> pixels, int W, float[] prob, out RotRect rect)
-    {
-        rect = default;
-        // the blob's outline is enough for its hull: the leftmost and rightmost pixel of every row
-        int minY = int.MaxValue, maxY = int.MinValue;
-        foreach (int p in pixels) { int y = p / W; if (y < minY) minY = y; if (y > maxY) maxY = y; }
-        int rows = maxY - minY + 1;
-        var left = new int[rows];
-        var right = new int[rows];
-        Array.Fill(left, int.MaxValue);
-        Array.Fill(right, int.MinValue);
-        foreach (int p in pixels)
-        {
-            int y = p / W, x = p - y * W, r = y - minY;
-            if (x < left[r]) left[r] = x;
-            if (x > right[r]) right[r] = x;
-        }
-        var pts = new List<Point>(rows * 2);
-        for (int r = 0; r < rows; r++)
-        {
-            if (left[r] == int.MaxValue) continue;
-            pts.Add(new Point(left[r], minY + r));
-            if (right[r] != left[r]) pts.Add(new Point(right[r], minY + r));
-        }
-        var hull = Hull(pts);
-        if (hull.Count < 3) return false;
-
-        // rotating calipers: the hull edge whose direction gives the smallest rectangle
-        double best = double.MaxValue;
-        Vector bu = default, bv = default;
-        double a0 = 0, a1 = 0, b0 = 0, b1 = 0;
-        for (int i = 0; i < hull.Count; i++)
-        {
-            var e = hull[(i + 1) % hull.Count] - hull[i];
-            double len = e.Length;
-            if (len < 1e-9) continue;
-            var u = e / len;
-            var v = new Vector(-u.Y, u.X);
-            double mina = double.MaxValue, maxa = double.MinValue, minb = double.MaxValue, maxb = double.MinValue;
-            foreach (var p in hull)
-            {
-                double a = p.X * u.X + p.Y * u.Y, b = p.X * v.X + p.Y * v.Y;
-                if (a < mina) mina = a;
-                if (a > maxa) maxa = a;
-                if (b < minb) minb = b;
-                if (b > maxb) maxb = b;
-            }
-            double area = (maxa - mina) * (maxb - minb);
-            if (area < best) { best = area; bu = u; bv = v; a0 = mina; a1 = maxa; b0 = minb; b1 = maxb; }
-        }
-        double rw = a1 - a0, rh = b1 - b0;
-        if (Math.Min(rw, rh) < MinBoxSide) return false;
-
-        // mean probability of the blob's text pixels (the 2×2 growth around them left out)
-        double sum = 0;
-        int n = 0;
-        foreach (int p in pixels)
-        {
-            if (prob[p] <= BinThresh) continue;
-            sum += prob[p];
-            n++;
-        }
-        if (n == 0 || sum / n < BoxThresh) return false;
-
-        // unclip: grow every side by area × ratio / perimeter
-        double d = rw * rh * UnclipRatio / (2 * (rw + rh));
-        a0 -= d; a1 += d; b0 -= d; b1 += d;
-        if (Math.Min(a1 - a0, b1 - b0) < MinBoxSide + 2) return false;
-        // pixel centres → pixel corners (+0.5)
-        var centre = (Point)(bu * ((a0 + a1) / 2) + bv * ((b0 + b1) / 2)) + new Vector(0.5, 0.5);
-        rect = a1 - a0 >= b1 - b0
-            ? new RotRect(centre, bu, (a1 - a0) / 2, (b1 - b0) / 2)
-            : new RotRect(centre, bv, (b1 - b0) / 2, (a1 - a0) / 2);
-        return true;
-    }
-
-    /// <summary>
-    /// A found rectangle's corners in reading order, mapped by <paramref name="back"/>: left to right for a line lying across
-    /// the page; for one standing up the page downwards (a line turned clockwise), plus the other way round (turned
-    /// counter-clockwise) - only reading it tells which one is right.
-    /// </summary>
-    private static (Quad Main, Quad? Flipped) Orient(RotRect r, Func<Point, Point> back)
-    {
-        var u = r.Axis;
-        bool upright = r.HalfLong >= 1.5 * r.HalfShort && Math.Abs(u.Y) > Math.Abs(u.X);
-        Vector along;
-        double ha, hd;
-        if (upright)
-        {
-            along = u.Y >= 0 ? u : -u;
-            ha = r.HalfLong;
-            hd = r.HalfShort;
-        }
-        else
-        {
-            // the axis nearer the horizontal reads left to right
-            var v = new Vector(-u.Y, u.X);
-            if (Math.Abs(u.X) >= Math.Abs(v.X)) { along = u.X >= 0 ? u : -u; ha = r.HalfLong; hd = r.HalfShort; }
-            else { along = v.X >= 0 ? v : -v; ha = r.HalfShort; hd = r.HalfLong; }
-        }
-        Quad Make(Vector a)
-        {
-            var down = new Vector(-a.Y, a.X); // the letters' "down": a quarter turn clockwise from the reading direction
-            return new Quad(back(r.Centre - a * ha - down * hd), back(r.Centre + a * ha - down * hd),
-                back(r.Centre + a * ha + down * hd), back(r.Centre - a * ha + down * hd));
-        }
-        return (Make(along), upright ? Make(-along) : null);
-    }
-
-    /// <summary>Convex hull (Andrew's monotone chain), counter-clockwise.</summary>
-    private static List<Point> Hull(List<Point> pts)
-    {
-        pts.Sort((p, q) => p.X != q.X ? p.X.CompareTo(q.X) : p.Y.CompareTo(q.Y));
-        if (pts.Count < 3) return pts;
-        static double Cross(Point o, Point a, Point b) => (a.X - o.X) * (b.Y - o.Y) - (a.Y - o.Y) * (b.X - o.X);
-        var h = new Point[pts.Count * 2];
-        int k = 0;
-        for (int i = 0; i < pts.Count; i++)
-        {
-            while (k >= 2 && Cross(h[k - 2], h[k - 1], pts[i]) <= 0) k--;
-            h[k++] = pts[i];
-        }
-        for (int i = pts.Count - 2, t = k + 1; i >= 0; i--)
-        {
-            while (k >= t && Cross(h[k - 2], h[k - 1], pts[i]) <= 0) k--;
-            h[k++] = pts[i];
-        }
-        return h.Take(k - 1).ToList();
-    }
-
-    private static double Dist(Point a, Point b) => (a - b).Length;
-
-    // ------------------------------------------------------------------ recognition
-
-    /// <summary>
-    /// A line cut out of the picture, upright: <c>Map(u, v)</c> - u along the reading direction (0..W), v down the letters
-    /// (0..H) - gives the picture point.
-    /// </summary>
-    private sealed class Crop
-    {
-        public readonly Quad Q;
-        public readonly double W, H;
-        private readonly int _picW, _picH;
-
-        public Crop(Quad q, int picW, int picH)
-        {
-            Q = q;
-            W = Math.Max(Dist(q.TL, q.TR), Dist(q.BL, q.BR));
-            H = Math.Max(Dist(q.TL, q.BL), Dist(q.TR, q.BR));
-            _picW = picW;
-            _picH = picH;
-        }
-
-        public Point Map(double u, double v)
-        {
-            double s = u / W, t = v / H;
-            double x = (1 - s) * (1 - t) * Q.TL.X + s * (1 - t) * Q.TR.X + s * t * Q.BR.X + (1 - s) * t * Q.BL.X;
-            double y = (1 - s) * (1 - t) * Q.TL.Y + s * (1 - t) * Q.TR.Y + s * t * Q.BR.Y + (1 - s) * t * Q.BL.Y;
-            return new Point(x, y);
-        }
-
-        public Point Centre => Map(W / 2, H / 2);
-
-        /// <summary>The reading direction in the picture (unit length).</summary>
-        public Vector Along
-        {
-            get
-            {
-                var d = Map(W, H / 2) - Map(0, H / 2);
-                return d.Length < 1e-9 ? new Vector(1, 0) : d / d.Length;
-            }
-        }
-
-        /// <summary>A stretch of the line (crop coordinates) as a box in the picture (inside it).</summary>
-        public Rect Box(double u0, double v0, double u1, double v1)
-        {
-            var pts = new[] { Map(u0, v0), Map(u1, v0), Map(u1, v1), Map(u0, v1) };
-            double l = Math.Clamp(pts.Min(p => p.X), 0, _picW), t = Math.Clamp(pts.Min(p => p.Y), 0, _picH);
-            double r = Math.Clamp(pts.Max(p => p.X), 0, _picW), b = Math.Clamp(pts.Max(p => p.Y), 0, _picH);
-            return new Rect(l, t, Math.Max(0, r - l), Math.Max(0, b - t));
-        }
-    }
-
-    /// <summary>LF_OCR_DUMP=folder: the dev tools save every line exactly as the recogniser gets it.</summary>
-    private static readonly string? DumpDir = Environment.GetEnvironmentVariable("LF_OCR_DUMP");
-
-    /// <summary>
-    /// Lines go to the recogniser a quarter wider than they are: narrow label fonts then still get enough steps per letter
-    /// for the small marks (ń, ę) to survive. LF_OCR_STRETCH overrides it for experiments.
-    /// </summary>
-    private static readonly double Stretch = double.TryParse(Environment.GetEnvironmentVariable("LF_OCR_STRETCH"), NumberStyles.Float,
-        CultureInfo.InvariantCulture, out double s) ? s : 1.25;
-
-    /// <summary>PP-OCR's reading of every line (same order as <paramref name="crops"/>).</summary>
-    private static (List<OcrWord> Words, string Text, float Score)[] ReadCrops(PixelBuffer px, List<Crop> crops, CancellationToken ct, out string info)
-    {
-        var sw = Stopwatch.StartNew();
-        long runMs = 0;
-        var result = new (List<OcrWord> Words, string Text, float Score)[crops.Count];
-        // similar lengths together: less padding in a batch
-        var order = Enumerable.Range(0, crops.Count).OrderBy(i => crops[i].W / crops[i].H).ToArray();
-        var classes = _classes!;
-        for (int start = 0; start < order.Length; start += RecBatch)
-        {
-            ct.ThrowIfCancellationRequested();
-            var batch = order.Skip(start).Take(RecBatch).Select(i => crops[i]).ToList();
-            int width = Math.Max(RecMinWidth, batch.Max(c => (int)Math.Ceiling(RecHeight * c.W / c.H * Stretch)));
-            width = (width + 7) / 8 * 8;
-            int plane = RecHeight * width;
-            var input = new float[batch.Count * 3 * plane]; // 0 = the grey PaddleOCR pads with
-            var used = new int[batch.Count];
-            Parallel.For(0, batch.Count, n =>
-            {
-                var c = batch[n];
-                int rw = Math.Clamp((int)Math.Ceiling(RecHeight * c.W / c.H * Stretch), 1, width);
-                used[n] = rw;
-                double fu = c.W / rw, fv = c.H / RecHeight;
-                int baseIndex = n * 3 * plane;
-                for (int y = 0; y < RecHeight; y++)
-                    for (int x = 0; x < rw; x++)
-                    {
-                        var p = c.Map((x + 0.5) * fu, (y + 0.5) * fv);
-                        Sample(px, p.X, p.Y, fu, fv, out float b, out float g, out float r);
-                        int o = baseIndex + y * width + x;
-                        input[o] = b / 127.5f - 1;
-                        input[plane + o] = g / 127.5f - 1;
-                        input[2 * plane + o] = r / 127.5f - 1;
-                    }
-            });
-            if (DumpDir != null) Dump(input, batch.Count, width, start);
-            long t0 = sw.ElapsedMilliseconds;
-            var (prob, shape) = _rec!.Run(input, new long[] { batch.Count, 3, RecHeight, width });
-            runMs += sw.ElapsedMilliseconds - t0;
-            int T = (int)shape[1], C = (int)shape[2];
-            if (C != classes.Length) Log.Warn($"PP-OCR: the recogniser has {C} classes, the dictionary {classes.Length}");
-            double stride = (double)width / T;
-            for (int n = 0; n < batch.Count; n++)
-            {
-                var line = Decode(prob, n, T, C, classes, out float score);
-                var words = line.Count == 0 ? new List<OcrWord>() : Words(line, batch[n], stride, batch[n].W / used[n]);
-                result[order[start + n]] = (words, string.Concat(line.Select(g => g.Text)).Trim(), score);
-            }
-        }
-        info = $"{crops.Count} lines in {sw.ElapsedMilliseconds} ms, model {runMs} ms";
-        return result;
-    }
-
-    /// <summary>
-    /// Windows' engine reads the straightened lines: stacked into a sheet (dark letters on light, ~26 px tall, a gap between
-    /// rows), one call per sheet; every word goes back to the line it sits in. Per line: its words in reading order.
-    /// </summary>
-    private static List<OcrWord>[] ReadWithWindows(PixelBuffer px, List<Crop> crops, Func<PixelBuffer, CancellationToken, List<OcrLine>?> windows, CancellationToken ct)
-    {
-        var result = new List<(double U, OcrWord Word)>[crops.Count];
-        for (int i = 0; i < result.Length; i++) result[i] = new();
-        int limit = TextRecognizer.SheetLimit, pitch = SheetRow + SheetGap;
-        int perSheet = Math.Max(1, (limit - 2 * SheetMargin) / pitch);
-        for (int first = 0; first < crops.Count; first += perSheet)
-        {
-            ct.ThrowIfCancellationRequested();
-            int count = Math.Min(perSheet, crops.Count - first);
-            var scale = new double[count];
-            var widths = new int[count];
-            for (int r = 0; r < count; r++)
-            {
-                var c = crops[first + r];
-                scale[r] = SheetRow / c.H;
-                widths[r] = Math.Clamp((int)Math.Ceiling(c.W * scale[r]), 1, limit - 2 * SheetMargin);
-            }
-            int sw = widths.Max() + 2 * SheetMargin, sh = count * pitch + 2 * SheetMargin - SheetGap;
-            var sheet = new PixelBuffer(sw, sh);
-            Array.Fill(sheet.Data, (byte)255);
-            Parallel.For(0, count, r =>
-            {
-                var c = crops[first + r];
-                double k = scale[r], f = 1 / k;
-                int top = SheetMargin + r * pitch, w = widths[r];
-                var row = new byte[w * SheetRow * 3];
-                long sum = 0;
-                for (int y = 0; y < SheetRow; y++)
-                    for (int x = 0; x < w; x++)
-                    {
-                        var p = c.Map((x + 0.5) * f, (y + 0.5) * f);
-                        Sample(px, p.X, p.Y, f, f, out float b, out float g, out float rr);
-                        int o = (y * w + x) * 3;
-                        row[o] = (byte)(b + 0.5f);
-                        row[o + 1] = (byte)(g + 0.5f);
-                        row[o + 2] = (byte)(rr + 0.5f);
-                        sum += (row[o] * 114 + row[o + 1] * 587 + row[o + 2] * 299) / 1000;
-                    }
-                // light letters on a dark background are turned around: the sheet is light all over
-                bool invert = sum < (long)w * SheetRow * 110;
-                var d = sheet.Data;
-                for (int y = 0; y < SheetRow; y++)
-                    for (int x = 0; x < w; x++)
-                    {
-                        int o = (y * w + x) * 3, t = ((top + y) * sheet.Width + SheetMargin + x) * 4;
-                        d[t] = invert ? (byte)(255 - row[o]) : row[o];
-                        d[t + 1] = invert ? (byte)(255 - row[o + 1]) : row[o + 1];
-                        d[t + 2] = invert ? (byte)(255 - row[o + 2]) : row[o + 2];
-                    }
-            });
-            var lines = windows(sheet, ct);
-            if (lines == null) continue;
-            foreach (var word in lines.SelectMany(l => l.Words))
-            {
-                double cy = word.Box.Y + word.Box.Height / 2;
-                int r = (int)Math.Floor((cy - SheetMargin) / pitch);
-                if (r < 0 || r >= count) continue;
-                double top = SheetMargin + r * pitch;
-                if (cy > top + SheetRow) continue; // in the gap between two lines
-                var c = crops[first + r];
-                double k = scale[r];
-                double u0 = Math.Clamp((word.Box.Left - SheetMargin) / k, 0, c.W), u1 = Math.Clamp((word.Box.Right - SheetMargin) / k, 0, c.W);
-                double v0 = Math.Clamp((word.Box.Top - top) / k, 0, c.H), v1 = Math.Clamp((word.Box.Bottom - top) / k, 0, c.H);
-                result[first + r].Add((u0, new OcrWord(word.Text, c.Box(u0, v0, u1, v1))));
-            }
-        }
-        return result.Select(l => l.OrderBy(x => x.U).Select(x => x.Word).ToList()).ToArray();
-    }
-
-    /// <summary>
-    /// Pieces of one line put back together (the detector splits a line at wide gaps: "Faktura" | "VAT nr ..."), measured
-    /// along the line's own slant - so tilted lines on a photo don't get mixed up with the ones above and below - and the
-    /// lines put in reading order: down the page, then along it.
-    /// </summary>
-    private static List<OcrLine> JoinPieces(List<Crop> crops, List<OcrWord>?[] words)
-    {
-        var idx = Enumerable.Range(0, crops.Count).Where(i => words[i] is { Count: > 0 }).ToList();
-        var parent = Enumerable.Range(0, crops.Count).ToArray();
-        int Find(int i) { while (parent[i] != i) i = parent[i] = parent[parent[i]]; return i; }
-        foreach (int i in idx)
-            foreach (int j in idx)
-            {
-                if (j <= i) continue;
-                Crop a = crops[i], b = crops[j];
-                var u = a.Along;
-                if (Math.Abs(Vector.CrossProduct(u, b.Along)) > 0.17) continue; // more than ~10° apart
-                var v = new Vector(-u.Y, u.X);
-                var d = b.Centre - a.Centre;
-                if (Math.Abs(d * v) > 0.5 * Math.Min(a.H, b.H)) continue;     // not on the same line
-                double bc = d * u, gap = Math.Max(0, Math.Abs(bc) - (a.W + b.W) / 2);
-                if (gap < 2.2 * Math.Max(a.H, b.H)) parent[Find(i)] = Find(j);
-            }
-
-        // the page's direction: the long lines' average slant
-        var dir = idx.Aggregate(new Vector(0, 0), (s, i) => s + crops[i].Along * crops[i].W);
-        dir = dir.Length < 1e-9 ? new Vector(1, 0) : dir / dir.Length;
-        var down = new Vector(-dir.Y, dir.X);
-        static Point Mid(Rect r) => new(r.X + r.Width / 2, r.Y + r.Height / 2);
-        return idx.GroupBy(Find)
-            .Select(g =>
-            {
-                var along = crops[g.OrderByDescending(i => crops[i].W).First()].Along;
-                var line = g.SelectMany(i => words[i]!).OrderBy(w => (Vector)Mid(w.Box) * along).ToList();
-                var centre = g.Select(i => (Vector)crops[i].Centre).Aggregate((s, c) => s + c) / g.Count();
-                return (Line: new OcrLine(line), Down: centre * down, Along: centre * dir, Height: g.Max(i => crops[i].H));
-            })
-            .OrderBy(l => l.Down).ThenBy(l => l.Along)
-            .Aggregate(new List<(OcrLine Line, double Down, double Along, double Height)>(), (list, l) =>
-            {
-                // lines side by side (columns, "Label   value" far apart) keep left-to-right order within a row
-                int at = list.Count;
-                while (at > 0 && Math.Abs(list[at - 1].Down - l.Down) < 0.5 * Math.Min(list[at - 1].Height, l.Height) && list[at - 1].Along > l.Along) at--;
-                list.Insert(at, l);
-                return list;
-            })
-            .Select(l => l.Line).ToList();
-    }
-
-    /// <summary>
-    /// The better of the two readings of a line. When they say the same up to accents, Windows' wins (it gets ą, ł, ż right);
-    /// when they differ - or Windows' misses a part - PP-OCR's, if it is fairly sure of it: Windows' engine tends to drop
-    /// or make things up on photos.
-    /// </summary>
-    private static List<OcrWord>? Choose((List<OcrWord> Words, string Text, float Score) mine, List<OcrWord>? theirs, out bool windowsWon, out string theirText)
-    {
-        theirText = theirs == null ? "" : string.Join(" ", theirs.Select(w => w.Text)).Trim();
-        // one or two letters are only believed when the model is very sure (a logo is not a "C")
-        int letters = mine.Text.Count(c => !char.IsWhiteSpace(c));
-        bool mineOk = mine.Words.Count > 0 && mine.Score >= MinScore && (letters > 2 || mine.Score >= 0.85f);
-        windowsWon = false;
-        if (theirText.Length == 0) return mineOk ? mine.Words : null;
-        string a = Fold(theirText), b = Fold(mine.Text);
-        bool same = Similarity(a, b) >= 0.8 && a.Length >= b.Length * 0.85;
-        if (!mineOk || same || mine.Score < 0.7)
-        {
-            windowsWon = true;
-            return theirs;
-        }
-        return mine.Words;
-    }
-
-    /// <summary>
-    /// For comparing readings: lower case, no spaces, no accents; ł and t count as l (PP-OCR's Latin model reads Polish ł
-    /// as t or l), so "hasło" and "hasto" are the same reading.
-    /// </summary>
-    internal static string Fold(string s)
-    {
-        var sb = new StringBuilder(s.Length);
-        foreach (char ch in s.Normalize(NormalizationForm.FormD))
-        {
-            if (char.IsWhiteSpace(ch) || CharUnicodeInfo.GetUnicodeCategory(ch) == UnicodeCategory.NonSpacingMark) continue;
-            char c = char.ToLowerInvariant(ch);
-            sb.Append(c switch { 'ł' or 't' => 'l', 'ø' => 'o', 'đ' => 'd', 'ı' => 'i', _ => c });
-        }
-        return sb.ToString();
-    }
-
-    /// <summary>1 = the same, 0 = nothing in common (edit distance over the longer length).</summary>
-    private static double Similarity(string a, string b)
-    {
-        if (a.Length == 0 || b.Length == 0) return a.Length == b.Length ? 1 : 0;
-        return 1 - (double)Distance(a, b) / Math.Max(a.Length, b.Length);
-    }
-
-    /// <summary>Edit distance: letters added, dropped or changed to get from one to the other.</summary>
-    internal static int Distance(string a, string b)
-    {
-        if (a.Length == 0 || b.Length == 0) return Math.Max(a.Length, b.Length);
-        var prev = new int[b.Length + 1];
-        var cur = new int[b.Length + 1];
-        for (int j = 0; j <= b.Length; j++) prev[j] = j;
-        for (int i = 1; i <= a.Length; i++)
-        {
-            cur[0] = i;
-            for (int j = 1; j <= b.Length; j++)
-                cur[j] = Math.Min(Math.Min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
-            (prev, cur) = (cur, prev);
-        }
-        return prev[b.Length];
-    }
-
-    /// <summary>The detector's text probability as a grey picture (dev tools).</summary>
-    private static void DumpMap(float[] prob, int w, int h, string name)
-    {
-        try
-        {
-            Directory.CreateDirectory(DumpDir!);
-            var o = new PixelBuffer(w, h);
-            for (int i = 0; i < w * h; i++)
-            {
-                byte v = (byte)Math.Clamp(prob[i] * 255, 0, 255);
-                o.Data[i * 4] = o.Data[i * 4 + 1] = o.Data[i * 4 + 2] = v;
-                o.Data[i * 4 + 3] = 255;
-            }
-            File.WriteAllBytes(Path.Combine(DumpDir!, name), ImageIO.EncodePng(o.ToBitmap()));
-        }
-        catch (Exception ex) { Log.Warn("OCR dump: " + ex.Message); }
-    }
-
-    private static void Dump(float[] input, int count, int width, int first)
-    {
-        try
-        {
-            Directory.CreateDirectory(DumpDir!);
-            int plane = RecHeight * width;
-            for (int n = 0; n < count; n++)
-            {
-                var o = new PixelBuffer(width, RecHeight);
-                for (int i = 0; i < plane; i++)
-                {
-                    int b = n * 3 * plane + i;
-                    o.Data[i * 4] = (byte)Math.Clamp((input[b] + 1) * 127.5f, 0, 255);
-                    o.Data[i * 4 + 1] = (byte)Math.Clamp((input[plane + b] + 1) * 127.5f, 0, 255);
-                    o.Data[i * 4 + 2] = (byte)Math.Clamp((input[2 * plane + b] + 1) * 127.5f, 0, 255);
-                    o.Data[i * 4 + 3] = 255;
-                }
-                File.WriteAllBytes(Path.Combine(DumpDir!, $"line{first + n:000}.png"), ImageIO.EncodePng(o.ToBitmap()));
-            }
-        }
-        catch (Exception ex) { Log.Warn("OCR dump: " + ex.Message); }
-    }
-
-    private readonly record struct Glyph(string Text, int T0, int T1, float P);
-
-    /// <summary>CTC greedy decoding: the best class per step, repeats merged, blanks dropped; the score is the mean confidence.</summary>
-    private static List<Glyph> Decode(float[] prob, int n, int T, int C, string[] classes, out float score)
-    {
-        var glyphs = new List<Glyph>();
-        int prev = 0;
-        float sum = 0;
-        for (int t = 0; t < T; t++)
-        {
-            int o = (n * T + t) * C, best = 0;
-            float p = prob[o];
-            for (int c = 1; c < C; c++)
-                if (prob[o + c] > p) { p = prob[o + c]; best = c; }
-            if (best == 0) { prev = 0; continue; }
-            if (best == prev) { var g = glyphs[^1]; glyphs[^1] = g with { T1 = t }; continue; }
-            prev = best;
-            glyphs.Add(new Glyph(best < classes.Length ? classes[best] : "", t, t, p));
-            sum += p;
-        }
-        score = glyphs.Count == 0 ? 0 : sum / glyphs.Count;
-        return glyphs;
-    }
-
-    /// <summary>
-    /// The line's words with their boxes: every character sits where its CTC steps are; a word reaches halfway to its
-    /// neighbours. <paramref name="stride"/>: input pixels per step; <paramref name="scale"/>: crop pixels per input pixel.
-    /// </summary>
-    private static List<OcrWord> Words(List<Glyph> line, Crop crop, double stride, double scale)
-    {
-        int n = line.Count;
-        var centre = new double[n];
-        for (int i = 0; i < n; i++) centre[i] = (line[i].T0 + line[i].T1 + 1) / 2.0 * stride * scale;
-        double pitch = n > 1 ? (centre[n - 1] - centre[0]) / (n - 1) : crop.W;
-        double Left(int i) => i > 0 ? (centre[i - 1] + centre[i]) / 2 : Math.Max(0, centre[0] - pitch / 2);
-        double Right(int i) => i < n - 1 ? (centre[i] + centre[i + 1]) / 2 : Math.Min(crop.W, centre[n - 1] + pitch / 2);
-
-        var words = new List<OcrWord>();
-        int a = -1;
-        for (int i = 0; i <= n; i++)
-        {
-            bool gap = i == n || line[i].Text == " ";
-            if (!gap) { if (a < 0) a = i; continue; }
-            if (a < 0) continue;
-            var text = string.Concat(line.Skip(a).Take(i - a).Select(g => g.Text));
-            double u0 = n == 1 ? 0 : Left(a), u1 = n == 1 ? crop.W : Right(i - 1);
-            words.Add(new OcrWord(text, crop.Box(u0, 0, u1, crop.H)));
-            a = -1;
-        }
-        return words;
-    }
+    internal static bool Loaded => _find != null || Everyone.Any(r => r.Loaded);
 }

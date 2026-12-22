@@ -304,11 +304,7 @@ public partial class MainWindow : Window
         new NativeMenu()
             .Add(L.T("Screens.Open"), () => OpenShot(path), isDefault: true)
             .Add(L.T("Screens.Edit"), () => EditShot(path))
-            .Add(L.T("Screens.Copy"), () =>
-            {
-                var bmp = ImageIO.LoadFull(path);
-                if (bmp != null && ImageIO.CopyToClipboard(bmp)) Hud.Show(L.T("Capture.Copied"), "copy", this);
-            })
+            .Add(L.T("Screens.Copy"), () => CopyShot(path))
             .Add(L.T("Screens.Reveal"), () => ShellUtil.Reveal(path))
             .Separator()
             .Add(L.T("Screens.Delete"), () =>
@@ -316,6 +312,21 @@ public partial class MainWindow : Window
                 if (ShellUtil.MoveToRecycleBin(path)) ScheduleShotsReload();
             })
             .Show(hwnd, p.X, p.Y);
+    }
+
+    /// <summary>(Read and packed on another thread: a big HD capture takes a good half second.)</summary>
+    private async void CopyShot(string path)
+    {
+        try
+        {
+            var (bmp, png) = await Task.Run(() =>
+            {
+                var b = ImageIO.LoadFull(path);
+                return (b, b == null ? null : ImageIO.EncodePng(b));
+            });
+            if (bmp != null && ImageIO.CopyToClipboard(bmp, png)) Hud.Show(L.T("Capture.Copied"), "copy", this);
+        }
+        catch (Exception ex) { Log.Error("Copying from the library", ex); }
     }
 
     // =============================================================== player page
@@ -341,10 +352,12 @@ public partial class MainWindow : Window
             App.Instance?.OpenAny(files[0]);
     }
 
-    public void RefreshRecent()
+    public async void RefreshRecent()
     {
+        // (asked on another thread: a disk that sleeps, or a network drive that is gone, answers after seconds)
+        var recent = _s.RecentMedia.ToList();
+        var items = await Task.Run(() => recent.Where(File.Exists).Take(8).ToList());
         RecentList.Children.Clear();
-        var items = _s.RecentMedia.Where(File.Exists).Take(8).ToList();
         RecentHeader.Visibility = items.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         foreach (var path in items)
         {
@@ -492,7 +505,9 @@ public partial class MainWindow : Window
             InitialDirectory = _s.ScreenshotFolder,
             Title = L.T("Settings.Folder"),
         };
-        if (dlg.ShowDialog(this) == true)
+        bool chosen = dlg.ShowDialog(this) == true;
+        Program.LeaveFolder(); // (this dialog moves the whole app into the folder it shows)
+        if (chosen)
         {
             _s.SaveFolder = dlg.FolderName;
             App.Instance?.SettingsChanged();

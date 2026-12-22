@@ -38,23 +38,23 @@ internal static class AppPaths
     /// </summary>
     public static bool Ghost { get; } = Instance.Length > 0 && Environment.GetEnvironmentVariable("LINEARFRAME_GHOST") == "1";
 
+    /// <summary>A copy for trying things out: the switches made for tests (another update source, player options) only work there.</summary>
+    public static bool IsTestCopy => Instance.Length > 0 || IsDevBuild;
+
     /// <summary>Only the real, installed app registers itself with Windows (autostart, Start menu entry).</summary>
     public static bool RegistersWithWindows => !IsDevBuild && Instance.Length == 0;
 
     public static string DefaultScreenshotDir =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), AppName);
 
-    /// <summary>Folder holding libmpv-2.dll and ffmpeg.exe.</summary>
+    /// <summary>
+    /// A file of the "engine" folder (libmpv-2.dll, ffmpeg.exe, the text models...). Only ever from there: beside
+    /// LinearFrame.exe, or along PATH, could lie anybody's file of that name.
+    /// </summary>
     public static string? FindEngineFile(string fileName)
     {
-        string[] candidates =
-        {
-            Path.Combine(BaseDir, "engine", fileName),
-            Path.Combine(BaseDir, fileName),
-        };
-        foreach (var c in candidates)
-            if (File.Exists(c)) return c;
-        return null;
+        string file = Path.Combine(BaseDir, "engine", fileName);
+        return File.Exists(file) ? file : null;
     }
 
     private static string Init(string dir)

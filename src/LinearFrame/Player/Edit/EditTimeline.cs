@@ -36,8 +36,9 @@ public sealed class EditTimeline : FrameworkElement
     private static readonly Typeface EmojiFace = new("Segoe UI Emoji");
 
     private readonly DrawingVisual _content = new(), _head = new();
-    private readonly Dictionary<int, List<(double T, BitmapSource Bmp)>> _thumbs = new();
-    private readonly Dictionary<int, float[]> _waves = new();
+    // by clip, not by its place in the list: a join taken back and another file joined instead has the same place
+    private readonly Dictionary<EditClip, List<(double T, BitmapSource Bmp)>> _thumbs = new();
+    private readonly Dictionary<EditClip, float[]> _waves = new();
     private List<Piece> _pieces = new();
     private readonly List<(EditOverlay O, int Lane, double F0, double F1)> _bars = new();
     private int _lanes = 1;
@@ -107,18 +108,41 @@ public sealed class EditTimeline : FrameworkElement
         Rebuild();
     }
 
-    public void AddThumbnail(int clip, double t, BitmapSource bmp)
+    /// <summary>Another file is going to be edited: the film strips and waveforms of the last one go.</summary>
+    public void Clear()
     {
-        if (!_thumbs.TryGetValue(clip, out var list)) _thumbs[clip] = list = new();
-        int i = list.FindIndex(x => x.T > t);
-        if (i < 0) list.Add((t, bmp)); else list.Insert(i, (t, bmp));
-        RenderContent();
+        _thumbs.Clear();
+        _waves.Clear();
     }
 
-    public bool HasThumbnails(int clip) => _thumbs.ContainsKey(clip);
+    public void AddThumbnail(EditClip clip, double t, BitmapSource bmp)
+    {
+        if (!_thumbs.TryGetValue(clip, out var list)) _thumbs[clip] = list = new();
+        int i = list.FindIndex(x => x.T >= t);
+        if (i < 0) list.Add((t, bmp));
+        else if (list[i].T == t) list[i] = (t, bmp); // the exact picture in place of the quick one
+        else list.Insert(i, (t, bmp));
+        RenderSoon();
+    }
+
+    /// <summary>A film strip's pictures come several at the same moment: they are drawn together, once.</summary>
+    private void RenderSoon()
+    {
+        if (_renderSoon) return;
+        _renderSoon = true;
+        Dispatcher.InvokeAsync(() =>
+        {
+            _renderSoon = false;
+            RenderContent();
+        }, System.Windows.Threading.DispatcherPriority.Render);
+    }
+
+    private bool _renderSoon;
+
+    public bool HasThumbnails(EditClip clip) => _thumbs.ContainsKey(clip);
 
     /// <summary>Nearest film-strip picture of a clip (the editor uses it for the blurred background, too).</summary>
-    public BitmapSource? Thumbnail(int clip, double t)
+    public BitmapSource? Thumbnail(EditClip clip, double t)
     {
         if (!_thumbs.TryGetValue(clip, out var list) || list.Count == 0) return null;
         int lo = 0, hi = list.Count - 1;
@@ -131,7 +155,7 @@ public sealed class EditTimeline : FrameworkElement
         return list[lo].Bmp;
     }
 
-    public void SetWaveform(int clip, float[] peaks)
+    public void SetWaveform(EditClip clip, float[] peaks)
     {
         _waves[clip] = peaks;
         RenderContent();
@@ -148,7 +172,7 @@ public sealed class EditTimeline : FrameworkElement
         foreach (var s in Project.Segments)
         {
             var clip = Project.Clips[s.Clip];
-            if (!_waves.TryGetValue(s.Clip, out var peaks) || peaks.Length == 0 || clip.Duration <= 0) return null;
+            if (!_waves.TryGetValue(clip, out var peaks) || peaks.Length == 0 || clip.Duration <= 0) return null;
             double perSec = peaks.Length / clip.Duration;
             int a = Math.Max(0, (int)Math.Floor(s.In * perSec)), b = Math.Min(peaks.Length, (int)Math.Ceiling(s.Out * perSec));
             for (int i = a; i < b; i++) list.Add(peaks[i]);
@@ -509,7 +533,7 @@ public sealed class EditTimeline : FrameworkElement
     {
         if (Project == null) return;
         var clip = Project.Clips[pc.Clip];
-        if (!clip.HasVideo || !_thumbs.TryGetValue(pc.Clip, out var list) || list.Count == 0) return;
+        if (!clip.HasVideo || !_thumbs.TryGetValue(clip, out var list) || list.Count == 0) return;
         double aspect = clip.Width / (double)Math.Max(1, clip.Height);
         double cw = Math.Clamp(TrackH * aspect, 24, 140);
         double x0 = X(pc.F0);
@@ -518,7 +542,7 @@ public sealed class EditTimeline : FrameworkElement
         for (double x = first; x < rect.Right && x < ActualWidth; x += cw)
         {
             double t = pc.IsHold ? pc.SrcIn : pc.SrcIn + (x + cw / 2 - x0) / _pps;
-            var bmp = Thumbnail(pc.Clip, t);
+            var bmp = Thumbnail(clip, t);
             if (bmp == null) continue;
             double bw = TrackH * bmp.PixelWidth / (double)Math.Max(1, bmp.PixelHeight);
             dc.DrawImage(bmp, new Rect(x + (cw - bw) / 2, rect.Top, bw, TrackH));
@@ -527,8 +551,9 @@ public sealed class EditTimeline : FrameworkElement
 
     private void DrawWave(DrawingContext dc, Piece pc, double l, double r, Brush? brush = null)
     {
-        if (Project == null || pc.IsHold || !_waves.TryGetValue(pc.Clip, out var peaks) || peaks.Length == 0) return;
+        if (Project == null || pc.IsHold) return;
         var clip = Project.Clips[pc.Clip];
+        if (!_waves.TryGetValue(clip, out var peaks) || peaks.Length == 0) return;
         double perSec = peaks.Length / Math.Max(0.01, clip.Duration);
         double mid = WaveTop + WaveH / 2;
         brush ??= pc.Segment == SelectedSegment ? WaveSel : WaveBrush;
@@ -813,7 +838,17 @@ public sealed class EditTimeline : FrameworkElement
             _drag = Drag.None;
             Seek?.Invoke(Math.Clamp(_seekF, 0, Total), true);
         }
-        else _drag = Drag.None;
+        else
+        {
+            // a bar held when something took the mouse: it stays where it has got to, as one step to undo
+            var (item, moved, reordered) = (_dragItem, _movedInTime, _reordered);
+            _drag = Drag.None;
+            _dragItem = null;
+            _movedInTime = _reordered = false;
+            var bar = _bars.FirstOrDefault(b => ReferenceEquals(b.O, item));
+            if (item != null && moved && bar.O != null) OverlayMoved?.Invoke(item, bar.F0, bar.F1, true);
+            else if (reordered) ReorderEnded?.Invoke();
+        }
     }
 
     private Cursor HoverCursor(Point p)

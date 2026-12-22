@@ -487,7 +487,11 @@ public sealed class EditCanvasLayer : FrameworkElement
             return;
         }
         var d = p - _press;
-        if (d.Length > 2) _moved = true;
+        if (!_moved)
+        {
+            if (d.Length <= 2) return; // a click so far: nothing changes, and there is nothing to undo
+            _moved = true;
+        }
         switch (_drag)
         {
             case Drag.Move when _sel != null:
@@ -633,12 +637,7 @@ public sealed class EditCanvasLayer : FrameworkElement
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
-        if (_drag == Drag.None) return;
-        // something took the mouse mid-drag: what was set so far stands
-        _drag = Drag.None;
-        _video = null;
-        _guideX = _guideY = false;
-        InvalidateVisual();
+        Release(); // something took the mouse mid-drag: what was set so far stands
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)

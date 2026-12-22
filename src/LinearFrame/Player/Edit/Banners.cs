@@ -62,7 +62,7 @@ internal static partial class Banners
         var psi = new ProcessStartInfo(Ffmpeg.Exe!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true, RedirectStandardOutput = true };
         foreach (var a in new[] { "-hide_banner", "-nostdin", "-i", path, "-an", "-vf", $"alphaextract,scale={probeW}:-1:flags=area,bbox=min_val=24", "-f", "null", "-" })
             psi.ArgumentList.Add(a);
-        using var p = Process.Start(psi);
+        using var p = await Task.Run(() => Ffmpeg.Launch(psi));
         if (p == null) return null;
         p.StandardOutput.ReadToEndAsync().Forget();
         int x1 = int.MaxValue, y1 = int.MaxValue, x2 = -1, y2 = -1;
@@ -103,18 +103,24 @@ internal static partial class Banners
     public static async Task<string?> AudioAsync(BannerInfo b)
     {
         if (!b.HasAudio) return null;
-        var dir = Path.Combine(Path.GetTempPath(), "LinearFrame");
-        Directory.CreateDirectory(dir);
+        var dir = TempFiles.Folder();
         var key = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{b.Path}|{b.Length}|{b.Stamp.Ticks}")))[..12];
         var wav = Path.Combine(dir, $"banner-{key}.wav");
         if (File.Exists(wav)) return wav;
+        var part = Path.Combine(dir, $"banner-{key}-{Environment.ProcessId}.part.wav"); // (under its own name only when it is complete)
         var psi = new ProcessStartInfo(Ffmpeg.Exe!) { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
-        foreach (var a in new[] { "-hide_banner", "-nostdin", "-v", "error", "-y", "-i", b.Path, "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", wav })
+        foreach (var a in new[] { "-hide_banner", "-nostdin", "-v", "error", "-y", "-i", b.Path, "-vn", "-ac", "2", "-ar", "48000", "-c:a", "pcm_s16le", part })
             psi.ArgumentList.Add(a);
-        using var p = Process.Start(psi);
+        using var p = await Task.Run(() => Ffmpeg.Launch(psi));
         if (p == null) return null;
         p.StandardError.ReadToEndAsync().Forget();
         await p.WaitForExitAsync();
-        return p.ExitCode == 0 && File.Exists(wav) ? wav : null;
+        try
+        {
+            if (p.ExitCode == 0 && File.Exists(part)) File.Move(part, wav, true);
+            else File.Delete(part);
+        }
+        catch (Exception ex) { Log.Warn("Banner sound: " + ex.Message); }
+        return File.Exists(wav) ? wav : null;
     }
 }

@@ -151,7 +151,10 @@ internal static class Native
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hdc);
     [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern IntPtr FindWindow(string? cls, string? title);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr hWnd, int msg, IntPtr wParam, ref COPYDATASTRUCT lParam);
+    public const int ERROR_TIMEOUT = 1460;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, int msg, IntPtr wParam, ref COPYDATASTRUCT lParam, uint flags, uint timeoutMs, out IntPtr result);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] public static extern bool SetDllDirectory(string? path);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -177,7 +180,17 @@ internal static class Native
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern IntPtr MonitorFromRect(ref RECT rect, uint flags);
 
-    public const uint MONITOR_DEFAULTTONEAREST = 2;
+    public const uint MONITOR_DEFAULTTONULL = 0, MONITOR_DEFAULTTONEAREST = 2;
+
+    [DllImport("user32.dll")] private static extern bool IsWindowArranged(IntPtr hwnd);
+
+    /// <summary>Windows holds the window in a part of the screen (Win + arrow, or dragged to an edge).</summary>
+    public static bool IsArranged(IntPtr hwnd)
+    {
+        try { return IsWindowArranged(hwnd); }
+        catch (EntryPointNotFoundException) { return false; } // (Windows 10 before 1903)
+    }
+
     public const int SM_CXSMICON = 49, SM_CYSMICON = 50, SM_CXDRAG = 68, SM_CYDRAG = 69;
     public const uint GA_ROOT = 2;
 
@@ -275,6 +288,12 @@ internal static class Native
     // ---------- kernel32 / psapi ----------
     [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll")] public static extern bool SetProcessWorkingSetSizeEx(IntPtr proc, IntPtr min, IntPtr max, uint flags);
+
+    [StructLayout(LayoutKind.Sequential)] public struct HEAP_OPTIMIZE_RESOURCES_INFORMATION { public uint Version, Flags; }
+    public const int HeapOptimizeResources = 3;
+    [DllImport("kernel32.dll")] public static extern bool HeapSetInformation(IntPtr heap, int what, ref HEAP_OPTIMIZE_RESOURCES_INFORMATION info, nuint size);
+    [DllImport("kernel32.dll")] public static extern nuint HeapCompact(IntPtr heap, uint flags);
+    [DllImport("kernel32.dll")] public static extern IntPtr GetProcessHeap();
     [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr GetModuleHandle(string? name);
 

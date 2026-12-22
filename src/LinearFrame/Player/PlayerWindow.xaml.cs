@@ -37,6 +37,7 @@ public partial class PlayerWindow : Window
 
     private bool _editMode;
     private double _panelGrow;
+    private Native.RECT _beforeEdit, _inEdit; // the window before the editor made it bigger, and as the editor made it
     private CancellationTokenSource? _waveCts;
     private bool _waveDragging;
 
@@ -100,6 +101,7 @@ public partial class PlayerWindow : Window
         };
         AudioView.SizeChanged += (_, _) => UpdateAudioLayout();
         Editor.Finished += OnEditorFinished;
+        FileWindows.Watch(this, KeepPlace);
     }
 
     private static string F(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
@@ -202,6 +204,8 @@ public partial class PlayerWindow : Window
         _isAudio = MediaFormats.IsAudio(path);
         _hasVideo = !_isAudio;
         _layoutForNewFile = true;
+        _layoutPlain = _rehearsal || _editWhenLoaded;
+        _fitLater = false;
         _laidOut = _gotPicture = false;
         Title = $"{Path.GetFileName(path)} — LinearFrame";
         _overlay?.SetTitle(Path.GetFileName(path));
@@ -220,7 +224,7 @@ public partial class PlayerWindow : Window
         _mpv?.SetProperty("ab-loop-b", "no");
         // an animated GIF / WebP plays in a loop, like everywhere else
         _mpv?.SetProperty("loop-file", MediaFormats.IsAnimatedImage(path) ? "inf" : "no");
-        _mpv?.Command("loadfile", path, "replace");
+        _mpv?.Open(path);
         // asked for, not waited for: the player is busy opening the file for the next few hundred ms, and waiting for
         // its answer here kept the whole window from doing anything meanwhile
         _mpv?.CommandAsync("set", "pause", "no");
@@ -232,14 +236,14 @@ public partial class PlayerWindow : Window
             AudioTitle.Text = Path.GetFileNameWithoutExtension(path);
             AudioArtist.Text = "";
             AudioArtist.Visibility = Visibility.Collapsed;
-            ArtImageHost.Visibility = Visibility.Collapsed;
-            ArtIcon.Visibility = Visibility.Visible;
+            _coverOf = null;
+            LoadCoverArt(path);
             // (as the next thing this thread does, not here: a window that is just being shown for the first time
             // is put back to its own size by WPF when this is done inside its Loaded event)
             Dispatcher.BeginInvoke(new Action(() =>
             {
                 if (_path != path || !_isAudio) return;
-                if (_layoutForNewFile && !_fullscreen && WindowState == WindowState.Normal) ResizeForContent(680, 500);
+                if (_layoutForNewFile) FitToSong();
                 _layoutForNewFile = false;
                 UpdateAudioLayout();
                 if (_editWhenLoaded) return; // going straight into the editor: the window waits for it (OnFileLoaded)
@@ -287,11 +291,11 @@ public partial class PlayerWindow : Window
             AudioTitle.Text = string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(_path) : title;
             AudioArtist.Text = artist ?? "";
             AudioArtist.Visibility = string.IsNullOrWhiteSpace(artist) ? Visibility.Collapsed : Visibility.Visible;
-            _ = LoadCoverArt(_path!);
+            LoadCoverArt(_path!);
             double dur = _mpv.GetDouble("duration") ?? _mpv.Duration;
             Wave.Duration = dur;
             LoadWaveform(_path!, dur);
-            if (_layoutForNewFile && !_fullscreen && WindowState == WindowState.Normal) ResizeForContent(680, 500);
+            if (_layoutForNewFile) FitToSong();
             _layoutForNewFile = false;
             UpdateAudioLayout();
             _laidOut = true;
@@ -322,16 +326,24 @@ public partial class PlayerWindow : Window
         }
     }
 
-    private async Task LoadCoverArt(string path)
+    private string? _coverOf; // the song whose cover has been asked for
+
+    /// <summary>The song's cover, once per song: asked for with the song itself, not only when the player has read it.</summary>
+    private async void LoadCoverArt(string path)
     {
+        if (_coverOf == path) return;
+        _coverOf = path;
         ArtImageHost.Visibility = Visibility.Collapsed;
         ArtIcon.Visibility = Visibility.Visible;
-        if (!Ffmpeg.Available) return;
-        var art = await Ffmpeg.CoverArt(path, CancellationToken.None);
-        if (art == null || path != _path) return;
-        ArtImageHost.Background = new ImageBrush(art) { Stretch = Stretch.UniformToFill };
-        ArtImageHost.Visibility = Visibility.Visible;
-        ArtIcon.Visibility = Visibility.Collapsed;
+        try
+        {
+            var art = await Ffmpeg.CoverArt(path, CancellationToken.None);
+            if (art == null || path != _path) return;
+            ArtImageHost.Background = new ImageBrush(art) { Stretch = Stretch.UniformToFill };
+            ArtImageHost.Visibility = Visibility.Visible;
+            ArtIcon.Visibility = Visibility.Collapsed;
+        }
+        catch (Exception ex) { Log.Warn("Cover: " + ex.Message); }
     }
 
     // =============================================================== audio: waveform + layout
@@ -447,30 +459,53 @@ public partial class PlayerWindow : Window
         LogPictureSoon();
     }
 
+    private bool _layoutPlain;   // this file's window has the usual size and place (it goes straight into the editor), not yours
+    private bool _fitLater;      // the film was opened in full screen: its window gets its shape when that is left
+    private int _videoW, _videoH;
+
     /// <summary>
-    /// The window takes the shape of the film (see <see cref="PlayerLayout"/>) in the middle of its screen - for a
-    /// window that is not on screen yet, the screen the mouse is on (where the file was opened).
+    /// The window takes the shape of the film (see <see cref="PlayerLayout"/>) - where you put the last one, as big as
+    /// you made it, or in the middle of the screen (see <see cref="FileWindows"/>).
     /// </summary>
     private void FitToVideo(int videoW, int videoH)
     {
-        if (_hwnd == IntPtr.Zero || _fullscreen || _editMode || WindowState != WindowState.Normal || videoW <= 0 || videoH <= 0) return;
-        IntPtr mon;
-        if (_cloaked)
+        if (videoW <= 0 || videoH <= 0) return;
+        (_videoW, _videoH) = (videoW, videoH);
+        if (_fullscreen) _fitLater = true;
+        if (_hwnd == IntPtr.Zero || _fullscreen || _editMode || WindowState != WindowState.Normal) return;
+        double side = _layoutPlain ? 0 : _s.Files.Film;
+        WindowHelper.MoveTo(_hwnd, FileWindows.Place(this, _hwnd, _cloaked, _layoutPlain, (area, scale) =>
+            PlayerLayout.WindowFor(videoW, videoH, area.Width, area.Height, scale,
+                (int)Math.Ceiling(MinWidth * scale), (int)Math.Ceiling(MinHeight * scale), side * scale)));
+    }
+
+    /// <summary>The same for a song: a window of one size, as nothing about the file asks for another.</summary>
+    private void FitToSong()
+    {
+        if (_hwnd == IntPtr.Zero || _fullscreen || _editMode || WindowState != WindowState.Normal) return;
+        var f = _s.Files;
+        bool own = !_layoutPlain && f.SongWidth > 0 && f.SongHeight > 0;
+        double w = Math.Max(MinWidth, own ? f.SongWidth : 680), h = Math.Max(MinHeight, own ? f.SongHeight : 500);
+        WindowHelper.MoveTo(_hwnd, FileWindows.Place(this, _hwnd, _cloaked, _layoutPlain, (area, scale) =>
+            (Math.Min(area.Width, (int)Math.Round(w * scale)), Math.Min(area.Height, (int)Math.Round(h * scale)))));
+    }
+
+    /// <summary>
+    /// You moved the window (or resized it): that is where the next file opens. Not while editing - the editor makes
+    /// the window bigger for itself.
+    /// </summary>
+    private void KeepPlace(bool resized)
+    {
+        if (_rehearsal || _cloaked || _fullscreen || _editMode || _hwnd == IntPtr.Zero) return;
+        bool message = MessageView.Visibility == Visibility.Visible, song = _isAudio;
+        FileWindows.Remember(_hwnd, song ? "a song" : "a film", !resized || message ? null : (f, spot) =>
         {
-            Native.GetCursorPos(out var cursor);
-            mon = Native.MonitorFromPoint(cursor, Native.MONITOR_DEFAULTTONEAREST);
-        }
-        else mon = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
-        var info = new Native.MONITORINFOEX { cbSize = Marshal.SizeOf<Native.MONITORINFOEX>() };
-        if (!Native.GetMonitorInfo(mon, ref info)) return;
-        double scale = Native.GetDpiForMonitor(mon, 0, out uint dpi, out _) == 0 && dpi > 0 ? dpi / 96.0 : 1;
-        var wa = info.rcWork;
-        var (w, h) = PlayerLayout.WindowFor(videoW, videoH, wa.Width, wa.Height, scale,
-            (int)Math.Ceiling(MinWidth * scale), (int)Math.Ceiling(MinHeight * scale));
-        int x = wa.Left + (wa.Width - w) / 2, y = wa.Top + (wa.Height - h) / 2;
-        Native.GetWindowRect(_hwnd, out var now);
-        if (now.Left == x && now.Top == y && now.Width == w && now.Height == h) return;
-        Native.SetWindowPos(_hwnd, IntPtr.Zero, x, y, w, h, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            double w = spot.Width / spot.Scale, h = spot.Height / spot.Scale;
+            if (song) { f.SongWidth = w; f.SongHeight = h; return; }
+            // of a film the picture counts, not the black bars a window of another shape has around it
+            double pw = Math.Min(w, h * _aspect), ph = Math.Min(h, w / _aspect);
+            f.Film = Math.Round(Math.Sqrt(pw * ph), 2);
+        });
     }
 
     // ---- showing a new window once it is complete
@@ -632,20 +667,6 @@ public partial class PlayerWindow : Window
         if (w < MinWidth) { w = MinWidth; h = Math.Min(boxH, w / aspect); }
         if (h < MinHeight) h = MinHeight;
         return (w, h);
-    }
-
-    private void ResizeForContent(double widthDip, double heightDip)
-    {
-        if (_hwnd == IntPtr.Zero) return;
-        double scale = WindowHelper.DpiScale(this);
-        double extra = _editMode ? Editor.ActualHeight : 0;
-        int wpx = (int)Math.Round(widthDip * scale), hpx = (int)Math.Round((heightDip + extra) * scale);
-        var mon = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
-        var info = new Native.MONITORINFOEX { cbSize = Marshal.SizeOf<Native.MONITORINFOEX>() };
-        Native.GetMonitorInfo(mon, ref info);
-        var wa = info.rcWork;
-        int x = wa.Left + (wa.Width - wpx) / 2, y = wa.Top + (wa.Height - hpx) / 2;
-        Native.SetWindowPos(_hwnd, IntPtr.Zero, x, y, wpx, hpx, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
     }
 
     private void UpdateOverlayBounds()
@@ -831,6 +852,8 @@ public partial class PlayerWindow : Window
             var r = _restoreRect;
             Native.SetWindowPos(_hwnd, IntPtr.Zero, r.Left, r.Top, r.Width, r.Height, Native.SWP_FRAMECHANGED | Native.SWP_NOZORDER);
             if (_restoreState == WindowState.Maximized) WindowState = WindowState.Maximized;
+            else if (_fitLater && !_isAudio) FitToVideo(_videoW, _videoH); // another film was opened meanwhile
+            _fitLater = false;
         }
         UpdateOverlayModes();
         Dispatcher.BeginInvoke(new Action(UpdateOverlayBounds), System.Windows.Threading.DispatcherPriority.Render);
@@ -912,9 +935,7 @@ public partial class PlayerWindow : Window
             }
             else
             {
-                var dir = Path.Combine(Path.GetTempPath(), "LinearFrame");
-                Directory.CreateDirectory(dir);
-                path = temp = Path.Combine(dir, $"frame-{Environment.ProcessId}-{Environment.TickCount64}.png");
+                path = temp = Path.Combine(TempFiles.Folder(), $"frame-{Environment.ProcessId}-{Environment.TickCount64}.png");
             }
             var mpv = _mpv;
             int r = await Task.Run(() => mpv.Command("screenshot-to-file", path, "video"));
@@ -970,6 +991,7 @@ public partial class PlayerWindow : Window
         {
             if (!_editMode || _mpv == null || _overlay == null) return;
             _panelGrow = 0;
+            _beforeEdit = _inEdit = default;
             if (WindowState == WindowState.Normal)
             {
                 double scale = WindowHelper.DpiScale(this);
@@ -977,16 +999,18 @@ public partial class PlayerWindow : Window
                 var mon = Native.MonitorFromWindow(_hwnd, Native.MONITOR_DEFAULTTONEAREST);
                 var info = new Native.MONITORINFOEX { cbSize = Marshal.SizeOf<Native.MONITORINFOEX>() };
                 Native.GetMonitorInfo(mon, ref info);
-                int grow = (int)Math.Round(Editor.ActualHeight * scale);
-                int room = info.rcWork.Bottom - r.Bottom;
-                int up = Math.Max(0, grow - room);
-                int newTop = Math.Max(info.rcWork.Top, r.Top - up);
-                int newH = Math.Min(info.rcWork.Height, r.Height + grow);
+                int panel = (int)Math.Round(Editor.ActualHeight * scale);
+                // a small player (in a corner, say) also gets a picture big enough to edit by
+                int picture = Math.Max(r.Height, (int)(info.rcWork.Height * 0.42));
+                int newH = Math.Min(info.rcWork.Height, picture + panel);
+                int newTop = Math.Clamp(r.Top, info.rcWork.Top, Math.Max(info.rcWork.Top, info.rcWork.Bottom - newH));
                 // the editor needs some width for its tools
                 int minW = (int)Math.Round(900 * scale), newW = Math.Min(info.rcWork.Width, Math.Max(r.Width, minW));
                 int newLeft = Math.Clamp(r.Left - (newW - r.Width) / 2, info.rcWork.Left, Math.Max(info.rcWork.Left, info.rcWork.Right - newW));
                 Native.SetWindowPos(_hwnd, IntPtr.Zero, newLeft, newTop, newW, newH, Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
-                _panelGrow = newH - r.Height;
+                _panelGrow = Math.Min(panel, newH - r.Height);
+                _beforeEdit = r;
+                Native.GetWindowRect(_hwnd, out _inEdit);
             }
             Editor.Begin(this, _mpv, _overlay, clip);
             if (_editPending)
@@ -1006,12 +1030,24 @@ public partial class PlayerWindow : Window
         _editMode = false;
         Editor.Visibility = Visibility.Collapsed;
         if (_path != null) _mpv?.SetProperty("loop-file", MediaFormats.IsAnimatedImage(_path) ? "inf" : "no");
-        if (_panelGrow > 0 && !_fullscreen && WindowState == WindowState.Normal)
+        if (!_fullscreen && WindowState == WindowState.Normal)
         {
             Native.GetWindowRect(_hwnd, out var r);
-            Native.SetWindowPos(_hwnd, IntPtr.Zero, r.Left, r.Top, r.Width, (int)(r.Height - _panelGrow), Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+            if (_inEdit.Width > 0 && r.Equals(_inEdit))
+            {
+                // the window was left as the editor made it: back to what it was before - or, when the file went straight
+                // into the editor, to where files open
+                bool plain = _layoutPlain;
+                _layoutPlain = false;
+                if (!plain) WindowHelper.MoveTo(_hwnd, _beforeEdit);
+                else if (_isAudio) FitToSong();
+                else FitToVideo(_videoW, _videoH);
+            }
+            else if (_panelGrow > 0)
+                Native.SetWindowPos(_hwnd, IntPtr.Zero, r.Left, r.Top, r.Width, (int)(r.Height - _panelGrow), Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
         }
         _panelGrow = 0;
+        _beforeEdit = _inEdit = default;
         UpdateOverlayModes();
         RefreshOverlay();
         Dispatcher.BeginInvoke(new Action(UpdateOverlayBounds), System.Windows.Threading.DispatcherPriority.Render);

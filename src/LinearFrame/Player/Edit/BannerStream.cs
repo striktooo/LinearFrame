@@ -128,7 +128,7 @@ internal sealed class BannerStream : IDisposable
                 "-vf", $"crop={box.Width}:{box.Height}:{box.X}:{box.Y},scale={Width}:{Height}:flags=bicubic,fps={F(Fps)},format=bgra",
                 "-f", "rawvideo", "pipe:1" });
             foreach (var a in args) psi.ArgumentList.Add(a);
-            p = Process.Start(psi);
+            p = Ffmpeg.Launch(psi);
             if (p == null) return;
             try { p.PriorityClass = ProcessPriorityClass.AboveNormal; } catch { /* not allowed - fine */ }
             lock (_lock)

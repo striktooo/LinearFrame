@@ -156,6 +156,7 @@ public sealed class CaptureOverlayWindow : Window
         // a warm-up window never takes a click or the focus (it is invisible anyway)
         Native.AddExStyle(_hwnd, Native.WS_EX_TOOLWINDOW | (_warmup ? Native.WS_EX_TRANSPARENT | Native.WS_EX_NOACTIVATE : 0));
         Native.SetCloak(_hwnd, true);
+        WindowHelper.NeverActivate(_hwnd); // (by itself - the one that gets the keyboard is given it in Reveal)
         int disable = 1;
         Native.DwmSetWindowAttribute(_hwnd, Native.DWMWA_TRANSITIONS_FORCEDISABLED, ref disable, sizeof(int));
         Place();

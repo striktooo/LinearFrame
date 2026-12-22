@@ -19,7 +19,7 @@ git push origin v1.0.1
 ```
 
 GitHub Actions (plik `.github/workflows/release.yml`) sam:
-1. pobierze libmpv i FFmpeg,
+1. pobierze libmpv, FFmpeg, modele do czytania tekstu i najnowszą poprawkę .NET (prosto od Microsoftu),
 2. zbuduje aplikację w wersji z tagu (np. 1.0.1) i dołoży do niej .NET (folder `runtime`),
 3. spakuje `LinearFrame-1.0.1-win-x64.zip` (pełna paczka dla nowych osób), `LinearFrame-1.0.1-update.zip` (bez folderu
    `engine` — biorą ją zainstalowane kopie, w których mpv/FFmpeg się nie zmieniły) i `LinearFrame-1.0.1-app.zip` (same
@@ -35,12 +35,15 @@ workflow bierze go z tagu.
 ### Ręcznie, bez Actions
 
 ```powershell
-pwsh .\build.ps1 -UseLocalFfmpeg
+pwsh .\build.ps1
 gh release create v1.0.1 (Get-ChildItem dist\LinearFrame-1.0.1-*).FullName --title "LinearFrame 1.0.1" --notes "Co nowego…"
 ```
-(najpierw podnieś `<Version>` w `src/LinearFrame/LinearFrame.csproj`, żeby exe znało swój numer). Do wydania trafiają cztery
-pliki: pełny ZIP, mały ZIP aktualizacyjny i ich pliki `.sha256` — aktualizator sprawdza nimi, czy pobrana paczka nie została
-uszkodzona i czy zainstalowany silnik wideo nadal pasuje.
+(najpierw podnieś `<Version>` w `src/LinearFrame/LinearFrame.csproj`, żeby exe znało swój numer). Do wydania trafiają wszystkie
+pliki z tym numerem: ZIP-y i ich `.sha256` — aktualizator sprawdza nimi, czy pobrana paczka nie została uszkodzona i czy
+zainstalowane silniki nadal pasują.
+
+**Zanim wydasz:** FFmpeg i .NET czytają pliki z internetu, więc trzymaj je aktualne. .NET sam bierze najnowszą poprawkę, a o
+nowszym FFmpeg mówi na końcu `build.ps1` — wtedy zmień numer i sumę w `scripts/fetch-deps.ps1`.
 
 ## Jak kolega pobiera
 

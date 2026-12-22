@@ -700,6 +700,13 @@ public sealed class MarkupView : FrameworkElement
         PointerUp();
     }
 
+    /// <summary>Something took the mouse in the middle of a stroke: it ends there (it would go on without the button held).</summary>
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        PointerUp();
+    }
+
     internal void PointerUp()
     {
         if (!_pressed) return;

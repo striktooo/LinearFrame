@@ -199,7 +199,8 @@ internal sealed class LiveText : FrameworkElement
             if (Selected(i) && i + 1 < _words.Count && Selected(i + 1) && _words[i + 1].Line == _words[i].Line)
             {
                 var next = ViewRect(_words[i + 1].Word.Box);
-                r.Union(new Rect(r.Right, r.Top, Math.Max(0, next.Left - r.Right), r.Height));
+                if (next.Left > r.Right) r.Union(new Rect(r.Right, r.Top, next.Left - r.Right, r.Height));
+                else if (next.Right < r.Left) r.Union(new Rect(next.Right, r.Top, r.Left - next.Right, r.Height)); // (Arabic runs to the left)
             }
             dc.DrawRoundedRectangle(_showAll ? AllFill : SelFill, null, r, 3, 3);
         }

@@ -33,6 +33,9 @@ internal static class MediaFormats
     public static bool IsImage(string path) => Images.Contains(Path.GetExtension(path).ToLowerInvariant());
     public static bool IsMedia(string path) => IsVideo(path) || IsAudio(path) || IsAnimatedImage(path);
 
+    /// <summary>Lists of other files or addresses - by their name (see <see cref="MpvPlayer.Open"/>).</summary>
+    public static bool IsPlaylist(string path) => Path.GetExtension(path).ToLowerInvariant() is ".m3u" or ".m3u8" or ".pls" or ".cue" or ".edl" or ".url";
+
     /// <summary>Formats that ffmpeg can stream-copy back into the same container.</summary>
     public static bool CanTrim(string path)
     {

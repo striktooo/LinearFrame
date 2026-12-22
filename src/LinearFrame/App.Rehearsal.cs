@@ -65,7 +65,7 @@ public partial class App
                     var sw = Stopwatch.StartNew();
                     bool mpv = MpvNative.TryLoad(out _);
                     long tMpv = sw.ElapsedMilliseconds;
-                    bool ffmpeg = Ffmpeg.Warm();
+                    bool ffmpeg = Ffmpeg.Standby();
                     long tFfmpeg = sw.ElapsedMilliseconds - tMpv;
                     var (clip, picture) = RehearsalFiles();
                     return (clip: mpv ? clip : null, picture,

@@ -74,6 +74,7 @@ public partial class PlayerOverlay : Window
         {
             _hwnd = new WindowInteropHelper(this).Handle;
             Native.AddExStyle(_hwnd, Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW);
+            UI.WindowHelper.NeverActivate(_hwnd);
             if (StartCloaked || AppPaths.Ghost) Native.SetCloak(_hwnd, true);
             HwndSource.FromHwnd(_hwnd)?.AddHook(WndProc);
         };

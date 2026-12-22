@@ -23,13 +23,18 @@ internal static class SingleInstance
         catch { return false; } // can't tell: the normal start decides
     }
 
-    /// <summary>Hands the command line over to the running copy (it may still be starting up: a few tries).</summary>
+    /// <summary>
+    /// Hands the command line over to the running copy. That one may still be starting - right after Windows itself has
+    /// started, that takes a few seconds. False when there is nobody (left) to hand it to.
+    /// </summary>
     public static bool HandOver(string[] args)
     {
-        for (int i = 0; i < 10; i++)
+        var since = Stopwatch.StartNew();
+        while (since.Elapsed.TotalSeconds < 15)
         {
             if (Ipc.TrySendToRunningInstance(args)) return true;
-            Thread.Sleep(200);
+            if (!RunsAlready()) return false;
+            Thread.Sleep(150);
         }
         return false;
     }

@@ -205,6 +205,9 @@
                         <Border CornerRadius="2.5" Background="#3A3A3C"/>
                         <Border x:Name="SaveFill" CornerRadius="2.5" Background="#FFD60A" HorizontalAlignment="Left" Width="0"/>
                     </Grid>
+                    <Button x:Name="SaveStop" Style="{StaticResource Hud.IconButton}" Width="30" Height="28" Margin="8,0,0,0" ToolTip="{core:Loc Common.Cancel}" Click="SaveStop_Click">
+                        <ui:IconView Icon="close" Width="12" Height="12" StrokeWidth="2.4"/>
+                    </Button>
                 </StackPanel>
             </Grid>
 

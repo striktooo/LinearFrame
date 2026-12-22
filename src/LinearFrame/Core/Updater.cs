@@ -16,6 +16,9 @@ public sealed record UpdateInfo(Version Version, string Tag, string Notes, strin
     public string? AppZipUrl { get; init; }
     public string? AppShaUrl { get; init; }
     public long AppSize { get; init; }
+
+    /// <summary>The SHA-256 GitHub itself states for the packages, by address (it works one out for every uploaded file).</summary>
+    public IReadOnlyDictionary<string, string> Digests { get; init; } = new Dictionary<string, string>();
 }
 
 /// <summary>
@@ -31,9 +34,12 @@ internal static class Updater
     public const string Repo = "LinearFrame";
     public static string ReleasesPage => $"https://github.com/{Owner}/{Repo}/releases/latest";
 
-    /// <summary>LINEARFRAME_UPDATE_FEED may point to a local JSON file (testing).</summary>
-    private static string Feed => Environment.GetEnvironmentVariable("LINEARFRAME_UPDATE_FEED")
-                                  ?? $"https://api.github.com/repos/{Owner}/{Repo}/releases/latest";
+    /// <summary>
+    /// Where to ask for the latest release. LINEARFRAME_UPDATE_FEED may point to a local JSON file - in test copies only:
+    /// the installed LinearFrame takes its updates from its own page and nowhere else.
+    /// </summary>
+    private static string Feed => AppPaths.IsTestCopy && Environment.GetEnvironmentVariable("LINEARFRAME_UPDATE_FEED") is { Length: > 0 } feed
+        ? feed : $"https://api.github.com/repos/{Owner}/{Repo}/releases/latest";
 
     public static Version Current { get; } = Normalize(typeof(Updater).Assembly.GetName().Version ?? new Version(1, 0, 0));
 
@@ -58,6 +64,10 @@ internal static class Updater
     private static bool Trusted(string url) =>
         IsLocal(Feed) || url.StartsWith($"https://github.com/{Owner}/{Repo}/releases/download/", StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The release's own page - or the general one, should the answer name any other place.</summary>
+    internal static string PageOf(string? url) =>
+        url != null && url.StartsWith($"https://github.com/{Owner}/{Repo}/", StringComparison.OrdinalIgnoreCase) ? url : ReleasesPage;
+
     /// <summary>Returns the latest release if it is newer than this build, otherwise null.</summary>
     public static async Task<UpdateInfo?> CheckAsync(CancellationToken ct)
     {
@@ -73,11 +83,14 @@ internal static class Updater
 
         string? zip = null, sha = null, smallZip = null, smallSha = null, appZip = null, appSha = null;
         long size = 0, smallSize = 0, appSize = 0;
+        var digests = new Dictionary<string, string>();
         foreach (var a in root.GetProperty("assets").EnumerateArray())
         {
             var name = a.GetProperty("name").GetString() ?? "";
             var url = a.GetProperty("browser_download_url").GetString() ?? "";
             long bytes = a.TryGetProperty("size", out var sz) ? sz.GetInt64() : 0;
+            if (a.TryGetProperty("digest", out var dg) && dg.ValueKind == JsonValueKind.String && dg.GetString() is { } d
+                && d.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase) && d.Length == 71) digests[url] = d[7..];
             if (name.EndsWith("-win-x64.zip", StringComparison.OrdinalIgnoreCase)) { zip = url; size = bytes; }
             else if (name.EndsWith("-win-x64.zip.sha256", StringComparison.OrdinalIgnoreCase)) sha = url;
             else if (name.EndsWith("-update.zip", StringComparison.OrdinalIgnoreCase)) { smallZip = url; smallSize = bytes; }
@@ -95,9 +108,10 @@ internal static class Updater
         if (smallZip == null || smallSha == null || !Trusted(smallZip) || !Trusted(smallSha)) { smallZip = null; smallSha = null; }
         if (appZip == null || appSha == null || !Trusted(appZip) || !Trusted(appSha)) { appZip = null; appSha = null; }
         string notes = root.TryGetProperty("body", out var b) ? b.GetString() ?? "" : "";
-        string page = root.TryGetProperty("html_url", out var h) ? h.GetString() ?? ReleasesPage : ReleasesPage;
+        string page = PageOf(root.TryGetProperty("html_url", out var h) ? h.GetString() : null);
         return new UpdateInfo(ver, tag, notes, zip, sha, size, page)
         {
+            Digests = digests,
             SmallZipUrl = smallZip, SmallShaUrl = smallSha, SmallSize = smallSize,
             AppZipUrl = appZip, AppShaUrl = appSha, AppSize = appSize,
         };
@@ -153,7 +167,7 @@ internal static class Updater
             {
                 string? hash = await PackageHashAsync(await ReadTextAsync(pkg.Sha, ct), AppPaths.BaseDir, pkg.Left, ct);
                 if (hash == null) continue; // this copy has other files than the package counts on: the next bigger one
-                var path = await FetchAsync(pkg.Zip, pkg.Size, Path.Combine(UpdatesDir, $"LinearFrame-{u.Version}-{pkg.Suffix}.zip"), hash, progress, ct);
+                var path = await FetchAsync(pkg.Zip, pkg.Size, Path.Combine(UpdatesDir, $"LinearFrame-{u.Version}-{pkg.Suffix}.zip"), hash, u.Digests.GetValueOrDefault(pkg.Zip), progress, ct);
                 Log.Info(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"Update {u.Version}: {pkg.What}, {new FileInfo(path).Length / 1048576.0:0.#} MB"));
                 return path;
             }
@@ -163,12 +177,14 @@ internal static class Updater
         Log.Info($"Update {u.Version}: the full package");
         string? expected = null;
         if (u.ShaUrl != null)
-            expected = (await ReadTextAsync(u.ShaUrl, ct)).Trim().Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0];
-        return await FetchAsync(u.ZipUrl, u.Size, Path.Combine(UpdatesDir, $"LinearFrame-{u.Version}-win-x64.zip"), expected, progress, ct);
+            expected = (await ReadTextAsync(u.ShaUrl, ct)).Trim().Split(new[] { ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault();
+        return await FetchAsync(u.ZipUrl, u.Size, Path.Combine(UpdatesDir, $"LinearFrame-{u.Version}-win-x64.zip"), expected, u.Digests.GetValueOrDefault(u.ZipUrl), progress, ct);
     }
 
-    private static async Task<string> FetchAsync(string url, long size, string zipPath, string? expectedSha, IProgress<double>? progress, CancellationToken ct)
+    /// <summary>Downloads a package. It is only used when it matches every checksum there is - the release's own and GitHub's - and there has to be one.</summary>
+    private static async Task<string> FetchAsync(string url, long size, string zipPath, string? expectedSha, string? digest, IProgress<double>? progress, CancellationToken ct)
     {
+        if (expectedSha == null && digest == null) throw new InvalidDataException("The release has no checksum: nothing to check the download against");
         var part = zipPath + ".part";
         if (IsLocal(url)) File.Copy(url, part, true);
         else
@@ -189,20 +205,16 @@ internal static class Updater
             }
         }
 
-        if (expectedSha != null)
+        string actual;
+        await using (var fs = File.OpenRead(part)) actual = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct));
+        if (new[] { expectedSha, digest }.Any(x => x != null && !actual.Equals(x, StringComparison.OrdinalIgnoreCase)))
         {
-            string actual;
-            await using (var fs = File.OpenRead(part)) actual = Convert.ToHexString(await SHA256.HashDataAsync(fs, ct));
-            if (!actual.Equals(expectedSha, StringComparison.OrdinalIgnoreCase))
-            {
-                File.Delete(part);
-                throw new InvalidDataException("Update checksum mismatch");
-            }
+            File.Delete(part);
+            throw new InvalidDataException("Update checksum mismatch");
         }
         File.Move(part, zipPath, true);
         return zipPath;
     }
-
 
     /// <summary>Extracts the ZIP and returns the folder holding the new LinearFrame.exe.</summary>
     public static string Extract(string zipPath, Version v)
@@ -234,42 +246,111 @@ internal static class Updater
     }
 
     /// <summary>Replaces the app files with the new ones (renaming the running ones to *.old). Rolls back on failure.</summary>
-    public static bool Apply(string newRoot)
+    public static bool Apply(string newRoot) => Apply(newRoot, AppPaths.BaseDir);
+
+    /// <summary>
+    /// Everything is copied beside the old files first (*.new - that takes seconds), only then do the names change hands
+    /// (an instant): the computer switched off in the middle of an update still has a LinearFrame that starts.
+    /// </summary>
+    internal static bool Apply(string newRoot, string appDir)
     {
-        var appDir = AppPaths.BaseDir;
-        var moved = new List<(string Target, string Backup)>();
-        var copied = new List<string>();
+        var files = new List<(string From, string To)>();
+        var placed = new List<(string Target, string? Backup)>();
         try
         {
             foreach (var file in Directory.EnumerateFiles(newRoot, "*", SearchOption.AllDirectories))
             {
-                var rel = Path.GetRelativePath(newRoot, file);
-                var target = Path.Combine(appDir, rel);
+                var target = Path.Combine(appDir, Path.GetRelativePath(newRoot, file));
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+                files.Add((file, target));
+                File.Copy(file, target + ".new", true);
+            }
+            foreach (var (_, target) in files)
+            {
+                string? backup = null;
                 if (File.Exists(target))
                 {
-                    var backup = target + ".old";
+                    backup = target + ".old";
                     if (File.Exists(backup))
                     {
                         try { File.Delete(backup); }
                         catch { backup = $"{target}.{Guid.NewGuid():N}.old"; }
                     }
-                    File.Move(target, backup);
-                    moved.Add((target, backup));
+                    Move(target, backup);
                 }
-                File.Copy(file, target);
-                copied.Add(target);
+                placed.Add((target, backup));
+                Move(target + ".new", target);
             }
-            Log.Info($"Update applied: {copied.Count} files");
+            Log.Info($"Update applied: {files.Count} files");
             return true;
         }
         catch (Exception ex)
         {
             Log.Error("Update apply failed - rolling back", ex);
-            foreach (var c in copied) { try { File.Delete(c); } catch { /* best effort */ } }
-            foreach (var (t, bkp) in moved) { try { File.Move(bkp, t, true); } catch { /* best effort */ } }
+            foreach (var (target, backup) in Enumerable.Reverse(placed))
+            {
+                try
+                {
+                    if (backup != null) File.Move(backup, target, true);
+                    else File.Delete(target);
+                }
+                catch { /* best effort */ }
+            }
+            foreach (var (_, target) in files) { try { File.Delete(target + ".new"); } catch { /* best effort */ } }
             return false;
         }
+
+        // (a virus scanner may still be looking at a file that was written a moment ago)
+        static void Move(string from, string to)
+        {
+            for (int i = 0; ; i++)
+            {
+                try { File.Move(from, to); return; }
+                catch (Exception ex) when (i < 20 && ex is IOException or UnauthorizedAccessException && File.Exists(from) && !File.Exists(to)) { Thread.Sleep(100); }
+            }
+        }
+    }
+
+    /// <summary>What a package holds beside "engine" and "runtime". Nothing else in LinearFrame's folder is LinearFrame's.</summary>
+    internal static readonly string[] OwnFiles =
+    {
+        "LinearFrame.exe", "LinearFrame.dll", "LinearFrame.deps.json", "LinearFrame.runtimeconfig.json",
+        "CZYTAJ - README.txt", "LICENSE.txt", "THIRD-PARTY-NOTICES.txt", "OFL-TikTokSans.txt",
+    };
+
+    /// <summary>Models of earlier versions that nothing reads any more (up to 1.3.0: PP-OCRv5).</summary>
+    private static readonly string[] OldEngineFiles = { "ch_PP-OCRv5_det_mobile.onnx", "latin_PP-OCRv5_rec_mobile.onnx", "ppocrv5_latin_dict.txt" };
+
+    /// <summary>
+    /// Takes away the replaced files of an update (*.old, *.new) and engine files that are out of use. Only LinearFrame's
+    /// own: somebody may have unpacked it right into a folder full of other things, with .old files of their own.
+    /// </summary>
+    internal static int RemoveLeftovers(string appDir)
+    {
+        int removed = 0;
+        void Remove(string file)
+        {
+            try { File.Delete(file); removed++; } catch { /* still in use by the exiting process - next time */ }
+        }
+        try
+        {
+            foreach (var pattern in new[] { "*.old", "*.new" })
+            {
+                foreach (var file in Directory.EnumerateFiles(appDir, pattern))
+                {
+                    // "LinearFrame.exe.old", or "LinearFrame.exe.<32 digits>.old" where the first name was taken
+                    string name = Path.GetFileName(file)[..^4];
+                    if (name.Length > 33 && name[^33] == '.' && Guid.TryParseExact(name[^32..], "N", out _)) name = name[..^33];
+                    if (OwnFiles.Contains(name, StringComparer.OrdinalIgnoreCase)) Remove(file);
+                }
+                foreach (var folder in EngineAndRuntime.Select(f => Path.Combine(appDir, f)).Where(Directory.Exists))
+                    foreach (var file in Directory.EnumerateFiles(folder, pattern, SearchOption.AllDirectories)) Remove(file);
+            }
+            foreach (var file in OldEngineFiles.Select(f => Path.Combine(appDir, "engine", f)))
+                if (File.Exists(file)) Remove(file);
+        }
+        catch { /* ignore */ }
+        return removed;
     }
 
     /// <summary>
@@ -345,14 +426,7 @@ internal static class Updater
         if (old > 0) Log.Info($"Removed {old} folders of a replaced .NET version");
         // up to 1.2.0 LinearFrame.exe was one big file that unpacked a few libraries into the temp folder
         if (!string.IsNullOrEmpty(coreLibDir)) RemoveUnpackedLibraries(Path.Combine(Path.GetTempPath(), ".net", AppPaths.AppName));
-        try
-        {
-            foreach (var f in Directory.EnumerateFiles(AppPaths.BaseDir, "*.old", SearchOption.AllDirectories))
-            {
-                try { File.Delete(f); } catch { /* still in use by the exiting process - next time */ }
-            }
-        }
-        catch { /* ignore */ }
+        RemoveLeftovers(AppPaths.BaseDir);
         try
         {
             if (Directory.Exists(UpdatesDir))
